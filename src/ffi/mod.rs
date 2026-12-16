@@ -367,7 +367,7 @@ impl VideoStreamRequest {
 /// `b` is C for "bicubic"/"bicublin" (default 0.6 in libswscale, 0.5 in
 /// zimg, in [-2, 2]); other kernels take no `b`. Immutable: assign a new
 /// `ResizeParams` to change one.
-#[pyclass(frozen, eq)]
+#[pyclass(frozen, eq, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResizeParams {
     #[pyo3(get)]
