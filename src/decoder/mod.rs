@@ -1385,14 +1385,20 @@ fn container_hdr_metadata(ctx: &ffi::AVCodecContext) -> gpu_pipeline::HdrMetadat
         // as long as `ctx` is borrowed; FFmpeg returns one of them or null.
         unsafe { ffi::av_packet_side_data_get(side_data, count, kind) }
     };
-    let cll =
-        side_data_struct::<ffi::AVContentLightMetadata>(get(ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL));
+    // SAFETY (both calls): `get` returns null or one of `ctx`'s side-data
+    // entries, live while `ctx` is borrowed; both payload types are plain C
+    // structs of integers.
+    let cll = unsafe {
+        side_data_struct::<ffi::AVContentLightMetadata>(get(ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL))
+    };
     if let Some(c) = cll {
         meta.max_cll = Some(f64::from(c.MaxCLL));
     }
-    let mdcv = side_data_struct::<ffi::AVMasteringDisplayMetadata>(get(
-        ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
-    ));
+    let mdcv = unsafe {
+        side_data_struct::<ffi::AVMasteringDisplayMetadata>(get(
+            ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+        ))
+    };
     if let Some(m) = mdcv.filter(|m| m.has_luminance != 0 && m.max_luminance.den != 0) {
         meta.mastering_max = Some(f64::from(m.max_luminance.num) / f64::from(m.max_luminance.den));
     }
@@ -1400,21 +1406,26 @@ fn container_hdr_metadata(ctx: &ffi::AVCodecContext) -> gpu_pipeline::HdrMetadat
 }
 
 /// Copies the `T` a side-data entry holds, if the entry exists and its
-/// payload is at least `size_of::<T>()` bytes. `T` must be a plain C struct
-/// of integers (any bit pattern valid), as FFmpeg's side-data payloads are.
-fn side_data_struct<T: Copy>(entry: *const ffi::AVPacketSideData) -> Option<T> {
+/// payload is at least `size_of::<T>()` bytes.
+///
+/// # Safety
+///
+/// `entry` is null or points to a valid `AVPacketSideData` whose `data`, if
+/// non-null, holds `size` readable bytes, all live for the call. `T` is a
+/// plain C struct of integers, for which any bit pattern is valid (as
+/// FFmpeg's side-data payloads are).
+unsafe fn side_data_struct<T: Copy>(entry: *const ffi::AVPacketSideData) -> Option<T> {
     if entry.is_null() {
         return None;
     }
-    // SAFETY: a non-null entry from `av_packet_side_data_get` is a valid
-    // AVPacketSideData owned by the codec context the caller borrows.
+    // SAFETY: non-null, so valid per the contract.
     let entry = unsafe { &*entry };
     if entry.data.is_null() || entry.size < std::mem::size_of::<T>() {
         return None;
     }
-    // SAFETY: `data` holds at least `size_of::<T>()` readable bytes (checked
-    // above); `read_unaligned` makes no alignment assumption, and every bit
-    // pattern is a valid `T` (plain integer fields).
+    // SAFETY: `data` holds at least `size_of::<T>()` readable bytes (the
+    // contract, and the check above); `read_unaligned` makes no alignment
+    // assumption, and every bit pattern is a valid `T` (the contract).
     Some(unsafe { std::ptr::read_unaligned(entry.data as *const T) })
 }
 
