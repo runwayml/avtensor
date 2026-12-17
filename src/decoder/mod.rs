@@ -27,8 +27,13 @@ use crate::conversion;
 
 mod cfr;
 mod cuda;
+pub use cuda::ContextScope as CudaContextScope;
+#[cfg(test)]
+mod gpu_parity_tests;
+mod gpu_pipeline;
 mod io;
 mod motion;
+mod nvdec;
 mod pairwise;
 mod scenecut;
 
@@ -42,6 +47,22 @@ pub(crate) enum StreamSelectionError {
     #[error("Failed to find decoder for {kind} stream #{index}")]
     DecoderUnavailable { kind: &'static str, index: usize },
 }
+
+/// The stream can't be decoded on the GPU (`device`) though the CPU path
+/// decodes it: a codec, chroma format, bit depth, size or colour matrix the
+/// GPU's decoder or this pipeline doesn't handle. Callers retry without
+/// `device`.
+#[derive(Debug, thiserror::Error)]
+#[error("GPU decode unsupported: {0}")]
+pub(crate) struct GpuUnsupported(pub(crate) String);
+
+/// Fails with [`GpuUnsupported`].
+macro_rules! gpu_unsupported {
+    ($($arg:tt)*) => {
+        return Err(anyhow::Error::new($crate::decoder::GpuUnsupported(format!($($arg)*))))
+    };
+}
+pub(crate) use gpu_unsupported;
 
 struct StreamContext {
     stream_type: StreamType,
@@ -63,7 +84,9 @@ struct FilteringContext<'graph> {
     buffersrc_ctx: Option<AVFilterContextMut<'graph>>,
     buffersink_ctx: Option<AVFilterContextMut<'graph>>,
     /// How decoded frames reach `frame_data`: through the filter graph, or
-    /// directly when the graph would add nothing but copies.
+    /// directly when the graph would add nothing but copies. Declared (so
+    /// dropped) before `frame_data`: dropping a GPU pipeline waits for its
+    /// queued writes into `frame_data`.
     direct_path: DirectPath,
     /// Motion-interpolating frame-rate conversion, fed by the filter graph.
     motion: Option<MotionStage<'graph>>,
@@ -174,9 +197,17 @@ enum DirectPath {
     /// Audio frames are converted directly into the output tensor; used when
     /// the graph would be a no-op (`anull`).
     AudioPassthrough,
-    /// NVDEC frames stay in CUDA memory and are converted NV12 -> RGB by NPP
-    /// straight into the (CUDA) output tensor.
-    CudaConvert(cuda::CudaNv12ToRgb),
+    /// NVDEC frames are picked for `fps`, resized and converted on the GPU
+    /// with libtorch, into a CUDA or pinned host output (see
+    /// [`gpu_pipeline`]).
+    GpuPipeline(Box<gpu_pipeline::GpuPipeline>),
+}
+
+/// Whether a request takes the GPU pipeline: every `device` request does, so
+/// a stream gets one colour treatment (range, matrix, HDR) on the GPU
+/// whatever else is requested.
+pub fn gpu_pipeline_requested(request: &VideoStreamRequest) -> bool {
+    request.device.is_some()
 }
 
 pub struct DecodedStream {
@@ -246,14 +277,18 @@ pub struct VideoStreamRequest {
     /// if the FFmpeg build has no hardware decoder for the stream's codec or
     /// no GPU is available.
     pub hardware_acceleration: Option<bool>,
-    /// CUDA ordinal to keep decoded frames on. Implies
-    /// `hardware_acceleration` (an explicit `false` is an error); the output
-    /// tensor is allocated on this device and NV12 -> RGB conversion runs on
-    /// the GPU (NPP), so frames are never copied back to system memory. Only NVDEC's own downscaling
-    /// is available (`width`/`height` must both be set, even, and a strict
-    /// downscale — or both unset); fps resampling and HDR tone mapping are
-    /// not supported on this path.
+    /// CUDA ordinal to decode on, with the GPU pipeline (see
+    /// [`gpu_pipeline`]): NVDEC decode, then fps selection, resize and
+    /// YUV -> RGB (range, matrix, HDR tone mapping) on the GPU. Implies
+    /// `hardware_acceleration` (an explicit `false` is an error). Streams the
+    /// GPU can't decode fail with [`GpuUnsupported`].
     pub device: Option<i32>,
+    /// With `device`: return the frames in host memory instead of on the
+    /// GPU.
+    pub output_cpu: bool,
+    /// With `output_cpu`: return pinned host memory (see
+    /// [`crate::alloc::empty_host_output`]).
+    pub pin_memory: bool,
     /// Element type of the decoded video tensor. `Float32` decodes via
     /// 16-bit RGB, preserving the full depth of >8-bit sources.
     pub dtype: OutputDtype,
@@ -638,10 +673,38 @@ pub fn decode_media(
         let frames = filter_frames_seek(frames, &seek);
         decoded_stream.decoded_frames.extend(frames);
 
-        if let DirectPath::CudaConvert(converter) = &*direct_path {
-            // NPP conversions are asynchronous; make sure they are complete
-            // before the tensors are handed out.
-            converter.synchronize()?;
+        if let DirectPath::GpuPipeline(pipeline) = &mut *direct_path {
+            let mut frames = Vec::new();
+            if pipeline.decodes_directly()
+                && !has_finished_decoding(stream_type, frame_data, frame_data_ptr)
+            {
+                let first = pipeline.decode(
+                    None,
+                    frame_data,
+                    frame_data_ptr,
+                    frame_pts,
+                    &mut frames,
+                    decode_context.pkt_timebase,
+                    seek.start_time,
+                )?;
+                if let (None, Some(pts)) = (start.decoded, first) {
+                    start.decoded = Some(pts_to_seconds(pts, decode_context.pkt_timebase));
+                }
+                start.written(&frames);
+            } else if pipeline.decodes_directly() {
+                // Stopped early: the pictures still in the display delay are
+                // not needed, but the end of the stream checks their count.
+                pipeline.end_early()?;
+            }
+            pipeline.finish(
+                frame_data,
+                frame_data_ptr,
+                frame_pts,
+                &mut frames,
+                decode_context.pkt_timebase,
+                seek.start_time,
+            )?;
+            decoded_stream.decoded_frames.extend(frames);
         }
         if !matches!(direct_path, DirectPath::Disabled) {
             // The direct paths are stateless per frame; there is no graph to flush.
@@ -1308,6 +1371,53 @@ fn display_rotation(codecpar: &ffi::AVCodecParameters) -> Option<f64> {
     rotation.is_finite().then_some(rotation)
 }
 
+/// MaxCLL and mastering peak from the container's side data (mp4
+/// `clli`/`mdcv`, mkv colour metadata), which decoders attach to frames.
+fn container_hdr_metadata(ctx: &ffi::AVCodecContext) -> gpu_pipeline::HdrMetadata {
+    let mut meta = gpu_pipeline::HdrMetadata::default();
+    let (side_data, count) = (ctx.coded_side_data, ctx.nb_coded_side_data);
+    if side_data.is_null() || count <= 0 {
+        return meta;
+    }
+    let get = |kind| {
+        // SAFETY: an open codec context owns `nb_coded_side_data` entries at
+        // `coded_side_data` (copied from the stream's codecpar), and they live
+        // as long as `ctx` is borrowed; FFmpeg returns one of them or null.
+        unsafe { ffi::av_packet_side_data_get(side_data, count, kind) }
+    };
+    let cll =
+        side_data_struct::<ffi::AVContentLightMetadata>(get(ffi::AV_PKT_DATA_CONTENT_LIGHT_LEVEL));
+    if let Some(c) = cll {
+        meta.max_cll = Some(f64::from(c.MaxCLL));
+    }
+    let mdcv = side_data_struct::<ffi::AVMasteringDisplayMetadata>(get(
+        ffi::AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+    ));
+    if let Some(m) = mdcv.filter(|m| m.has_luminance != 0 && m.max_luminance.den != 0) {
+        meta.mastering_max = Some(f64::from(m.max_luminance.num) / f64::from(m.max_luminance.den));
+    }
+    meta
+}
+
+/// Copies the `T` a side-data entry holds, if the entry exists and its
+/// payload is at least `size_of::<T>()` bytes. `T` must be a plain C struct
+/// of integers (any bit pattern valid), as FFmpeg's side-data payloads are.
+fn side_data_struct<T: Copy>(entry: *const ffi::AVPacketSideData) -> Option<T> {
+    if entry.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null entry from `av_packet_side_data_get` is a valid
+    // AVPacketSideData owned by the codec context the caller borrows.
+    let entry = unsafe { &*entry };
+    if entry.data.is_null() || entry.size < std::mem::size_of::<T>() {
+        return None;
+    }
+    // SAFETY: `data` holds at least `size_of::<T>()` readable bytes (checked
+    // above); `read_unaligned` makes no alignment assumption, and every bit
+    // pattern is a valid `T` (plain integer fields).
+    Some(unsafe { std::ptr::read_unaligned(entry.data as *const T) })
+}
+
 /// The stream's display matrix, if it has one.
 ///
 /// This is the stream-level matrix only (e.g. an MP4 `tkhd` matrix). The
@@ -1395,10 +1505,10 @@ fn requested_rotation(
         .map(|m| autorotate_filters(&m))
         .unwrap_or_default();
     if request.device.is_some() && !filters.is_empty() {
-        return Err(anyhow!(
-            "device=\"cuda\" does not support autorotate (frames never \
-             reach the CPU filter graph)"
-        ));
+        gpu_unsupported!(
+            "device=\"cuda\" does not support autorotate of a rotated stream \
+             (frames never reach the CPU filter graph)"
+        );
     }
     Ok(filters)
 }
@@ -1519,14 +1629,20 @@ fn init_video_stream_context(
     };
     if request.device.is_some() && request.color_conversion == Some(ColorConversion::Accurate) {
         return Err(anyhow!(
-            "device=\"cuda\" converts on the GPU with NPP and does not \
+            "device=\"cuda\" converts on the GPU and does not \
              support color_conversion=\"accurate\""
         ));
     }
-    if request.device.is_some() && request.resize_filter.is_some() {
+    let gpu_pipeline = gpu_pipeline_requested(request);
+    if request.device.is_some()
+        && request.resize_filter.is_some()
+        && (request.resize_filter != Some(ResizeFilter::Bilinear)
+            || request.resize_params.is_some())
+    {
         return Err(anyhow!(
-            "device=\"cuda\" resizes with NVDEC's scaler and does not \
-             support resize_filter"
+            "device=\"cuda\" resizes with NVDEC's scaler, or with \
+             resize_filter=\"bilinear\" (antialiased, on the GPU); other kernels \
+             are not supported"
         ));
     }
 
@@ -1534,15 +1650,36 @@ fn init_video_stream_context(
     // codec's cuvid wrapper (e.g. h264_cuvid). Without a hardware device
     // context these decoders return frames in system memory (NV12), so the
     // downstream filter graph and tensor conversion are unchanged.
-    let decoder = if hardware_acceleration {
+    // The GPU pipeline decodes supported streams on NVDEC directly (see
+    // `nvdec`), keeping its decoders across decodes; FFmpeg's decoder is then
+    // opened in software but never fed. Streams NVDEC's scaler pre-resizes
+    // keep the `*_cuvid` path.
+    if gpu_pipeline {
+        // The pipeline converts NV12/P016 only. Without this, a 4:2:2 or
+        // 4:4:4 stream reaches the cuvid decoder and fails with a generic
+        // decode error instead of one callers can retry on.
+        let desc = unsafe { ffi::av_pix_fmt_desc_get(codecpar.format) };
+        let desc = unsafe { desc.as_ref() };
+        if let Some(desc) = desc.filter(|d| (d.log2_chroma_w, d.log2_chroma_h) != (1, 1)) {
+            gpu_unsupported!(
+                "device=\"cuda\" decodes 4:2:0 video only (this stream is {})",
+                unsafe { std::ffi::CStr::from_ptr(desc.name) }.to_string_lossy()
+            );
+        }
+    }
+    let direct_nvdec = gpu_pipeline
+        && (request.width.is_none() || request.resize_filter.is_some())
+        && nvdec::supported(codecpar.codec_id, codecpar.format);
+    let use_cuvid = hardware_acceleration && !direct_nvdec;
+    let decoder = if use_cuvid {
         let hw_name = format!("{}_cuvid", default_decoder.name().to_string_lossy());
         let hw_name_c = CString::new(hw_name.clone()).context("building decoder name")?;
-        let hw_decoder = AVCodec::find_decoder_by_name(&hw_name_c).with_context(|| {
-            anyhow!(
-                "Hardware acceleration was requested, but decoder '{}' is not available in this FFmpeg build",
-                hw_name
-            )
-        })?;
+        let Some(hw_decoder) = AVCodec::find_decoder_by_name(&hw_name_c) else {
+            gpu_unsupported!(
+                "Hardware acceleration was requested, but decoder '{hw_name}' is not \
+                 available in this FFmpeg build"
+            );
+        };
         log::debug!("Using hardware decoder {}", hw_name);
         hw_decoder
     } else {
@@ -1561,10 +1698,13 @@ fn init_video_stream_context(
         // GPU-resident output is a constrained pipeline: frames never reach
         // system memory, so only NVDEC's own capabilities are available
         // (autorotate is refused by requested_rotation above).
-        if request.frame_rate.is_some() {
+        if request.frame_rate.is_some()
+            && (request.fps_conversion != FpsConversion::Nearest
+                || request.fps_mode != FpsMode::Filter)
+        {
             return Err(anyhow!(
-                "device=\"cuda\" does not support fps resampling (frames never \
-                 reach the CPU filter graph)"
+                "device=\"cuda\" resamples with nearest-frame selection only \
+                 (fps_conversion=\"nearest\", fps_mode=\"filter\")"
             ));
         }
         if request.dtype != OutputDtype::Uint8 {
@@ -1574,6 +1714,9 @@ fn init_video_stream_context(
         }
         match (request.width, request.height) {
             (None, None) => {}
+            (Some(_), Some(_)) if request.resize_filter.is_some() => {
+                // Resized on the GPU after decoding at the native size.
+            }
             (Some(w), Some(h)) => {
                 // The output tensor is allocated with the requested
                 // dimensions and NVDEC's scaler must produce exactly them.
@@ -1602,24 +1745,27 @@ fn init_video_stream_context(
         let _ = device;
     }
 
-    if hardware_acceleration {
+    if use_cuvid {
         // Attach a CUDA device context to the decoder. The ffmpeg CLI creates
         // one implicitly for cuvid decoders; in library use the decoder needs
         // it to reach the GPU.
         //
         // With device, bind the context to the requested ordinal's
-        // CUDA *primary* context: torch owns the output tensor and NPP runs
-        // the color conversion, and both use the primary context, so all
-        // three see the same address space bookkeeping (torchcodec does the
-        // same for device="cuda").
+        // CUDA *primary* context: torch owns the output tensor and runs the
+        // color conversion on it, so decoder and torch see the same address
+        // space bookkeeping (torchcodec does the same for device="cuda").
         let device_cstr = request
             .device
             .map(|d| CString::new(d.to_string()).context("building device ordinal"))
             .transpose()?;
         let mut hw_opts: *mut ffi::AVDictionary = std::ptr::null_mut();
-        if request.device.is_some() {
+        if let Some(device) = request.device {
+            // Adopt the primary context as torch left it: FFmpeg's own
+            // `primary_ctx` refuses a primary context already active with
+            // other flags, as it is in any process where torch used CUDA.
+            cuda::make_primary_context_current(device)?;
             let ret = unsafe {
-                ffi::av_dict_set(&mut hw_opts, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0)
+                ffi::av_dict_set(&mut hw_opts, c"current_ctx".as_ptr(), c"1".as_ptr(), 0)
             };
             if ret < 0 {
                 return Err(anyhow!("Failed to build CUDA device options: {ret}"));
@@ -1643,6 +1789,18 @@ fn init_video_stream_context(
                 "Failed to create a CUDA device context for hardware-accelerated \
                  decoding (is an NVIDIA GPU available?): FFmpeg error {ret}"
             ));
+        }
+        if let (Some(device), true) = (request.device, gpu_pipeline_requested(request)) {
+            // NVDEC's frame copies run on this thread's side stream, where the
+            // GPU pipeline converts (see `gpu_pipeline`): on the legacy default
+            // stream, concurrent decodes would serialise.
+            let (_, stream) = crate::alloc::side_stream(device as i8)?;
+            // SAFETY: a CUDA device context's `hwctx` is an
+            // AVCUDADeviceContext; nothing has used its stream yet.
+            unsafe {
+                let dev = (*hw_device_ctx).data as *mut ffi::AVHWDeviceContext;
+                (*((*dev).hwctx as *mut AvCudaDeviceContext)).stream = stream;
+            }
         }
         // The codec context takes ownership of this reference and unrefs it
         // when the context is freed.
@@ -1670,7 +1828,7 @@ fn init_video_stream_context(
     // The resize request refers to the rotated frame, so NVDEC (which scales
     // before rotation) only pre-resizes unrotated streams. A `resize_filter`
     // kernel only exists in the filter graph, so it keeps the whole resize.
-    let hw_resize = if hardware_acceleration && rotate.is_empty() {
+    let hw_resize = if use_cuvid && rotate.is_empty() {
         compute_hw_resize(codecpar.width, codecpar.height, request).filter(|_| {
             let Some(filter) = request.resize_filter else {
                 return true;
@@ -1694,9 +1852,25 @@ fn init_video_stream_context(
         );
     }
 
-    decode_context
-        .open(Some(opts))
-        .context("Failed to open video codec")?;
+    let opened = decode_context.open(Some(opts));
+    if use_cuvid {
+        // A `*_cuvid` decoder fails to open when this GPU's NVDEC can't decode
+        // the stream (e.g. 10-bit H.264); the CPU path still can. Running out
+        // of memory is not that: the same request can succeed later.
+        opened.map_err(|e| {
+            let message = format!(
+                "{} could not open the stream on NVDEC: {e}",
+                decoder.name().to_string_lossy()
+            );
+            if e.raw_error() == Some(ffi::AVERROR(ffi::ENOMEM)) {
+                anyhow!(message)
+            } else {
+                anyhow::Error::new(GpuUnsupported(message))
+            }
+        })?;
+    } else {
+        opened.context("Failed to open video codec")?;
+    }
 
     if let Some((w, h)) = hw_resize {
         // The decoder only reports the resized dimensions once the stream has
@@ -1721,8 +1895,25 @@ fn init_video_stream_context(
         video_filter.height = Some(h as usize);
     }
     video_filter.source_color = SourceColorInfo::from_codec_context(&decode_context);
+    video_filter.source_full_range = codecpar.color_range == ffi::AVCOL_RANGE_JPEG
+        || matches!(
+            codecpar.format,
+            ffi::AV_PIX_FMT_YUVJ420P | ffi::AV_PIX_FMT_YUVJ422P | ffi::AV_PIX_FMT_YUVJ444P
+        );
+    video_filter.gpu_pipeline = gpu_pipeline;
+    video_filter.output_cpu = request.output_cpu;
+    video_filter.pin_memory = request.pin_memory;
     video_filter.rotate = rotate;
     log::debug!("Source color info: {:?}", video_filter.source_color);
+    if let (true, Some(device)) = (gpu_pipeline, request.device) {
+        // Before the output is allocated: on a full GPU, a stream the GPU
+        // can't decode or convert must still raise GpuUnsupportedError, not
+        // run out of memory first.
+        video_filter.gpu_stream_color(&decode_context)?;
+        if direct_nvdec {
+            nvdec::check_supported(device, codecpar.codec_id)?;
+        }
+    }
     video_filter.source_format = SourceFormat::new(
         buffersrc_pixel_format(&decode_context),
         decode_context.width,
@@ -1755,8 +1946,12 @@ fn init_video_stream_context(
     let device = request
         .device
         .map_or(tch::Device::Cpu, |d| tch::Device::Cuda(d as usize));
-    let dest =
-        crate::alloc::empty(&plan.shape, kind, device).context("allocating output Tensor")?;
+    let dest = if request.output_cpu {
+        crate::alloc::empty_host_output(&plan.shape, kind, request.pin_memory)
+            .context("allocating host output Tensor")?
+    } else {
+        crate::alloc::empty(&plan.shape, kind, device).context("allocating output Tensor")?
+    };
 
     let cfr = match request.fps_mode {
         FpsMode::Filter => None,
@@ -2572,6 +2767,39 @@ fn decode_packet(
 
     // Try to send packet to the decoder, and handle EAGAIN in case the decoder is not ready
     // to accept new input (e.g. because its buffers are full).
+    if let (DirectPath::GpuPipeline(pipeline), Some(pkt)) = (&mut *direct_path, packet) {
+        if !pkt.data.is_null() && pkt.size > 0 {
+            // SAFETY: the packet's data holds `size` bytes for this call.
+            pipeline
+                .observe_packet(unsafe { std::slice::from_raw_parts(pkt.data, pkt.size as usize) });
+        }
+    }
+    if let DirectPath::GpuPipeline(pipeline) = &mut *direct_path {
+        if pipeline.decodes_directly() {
+            let mut frames = Vec::new();
+            if !has_finished_decoding(stream_type, frame_data, frame_data_ptr) {
+                let first = pipeline
+                    .decode(
+                        packet,
+                        frame_data,
+                        frame_data_ptr,
+                        frame_pts,
+                        &mut frames,
+                        decode_context.pkt_timebase,
+                        seek.start_time,
+                    )
+                    .context("Error in the GPU pipeline")?;
+                if let (None, Some(pts)) = (start.decoded, first) {
+                    start.decoded = Some(pts_to_seconds(pts, decode_context.pkt_timebase));
+                }
+                start.written(&frames);
+            }
+            return Ok(DecodedFrames {
+                stream_index: *stream_index,
+                frames,
+            });
+        }
+    }
     loop {
         match decode_context.send_packet(packet) {
             Ok(()) => break,
@@ -2687,6 +2915,16 @@ fn compute_hw_resize(src_w: i32, src_h: i32, request: &VideoStreamRequest) -> Op
     Some((w as i32, h as i32))
 }
 
+/// `AVCUDADeviceContext` (libavutil/hwcontext_cuda.h, FFmpeg 7.x); not in
+/// rsmpeg's bindings because the header needs cuda.h.
+#[repr(C)]
+struct AvCudaDeviceContext {
+    cuda_ctx: *mut std::ffi::c_void,
+    stream: *mut std::ffi::c_void,
+    internal: *mut std::ffi::c_void,
+    flags: i32,
+}
+
 /// Returns true when the codec context decodes on GPU hardware (cuvid).
 fn is_hw_decoder(ctx: &AVCodecContext) -> bool {
     unsafe {
@@ -2798,7 +3036,7 @@ fn receive_and_filter_frames(
         // system memory so the software filter graph can process them —
         // unless the output is GPU-resident, in which case they stay put.
         if frame.format == ffi::AV_PIX_FMT_CUDA
-            && !matches!(direct_path, DirectPath::CudaConvert(_))
+            && !matches!(direct_path, DirectPath::GpuPipeline(_))
         {
             frame = download_hw_frame(&frame).context("Downloading hardware frame")?;
         }
@@ -2866,21 +3104,18 @@ fn receive_and_filter_frames(
                 }
                 continue;
             }
-            DirectPath::CudaConvert(converter) => {
-                let time_base = decode_context.pkt_timebase;
-                if let Some(converted) = direct_convert_cuda_frame(
-                    converter,
-                    &frame,
-                    frame_data,
-                    frame_data_ptr,
-                    frame_pts,
-                    time_base,
-                    seek,
-                )
-                .context("Error during CUDA frame conversion")?
-                {
-                    frames.push(converted);
-                }
+            DirectPath::GpuPipeline(pipeline) => {
+                pipeline
+                    .push(
+                        &frame,
+                        frame_data,
+                        frame_data_ptr,
+                        frame_pts,
+                        &mut frames,
+                        decode_context.pkt_timebase,
+                        seek.start_time,
+                    )
+                    .context("Error in the GPU pipeline")?;
                 continue;
             }
             DirectPath::Disabled => {}
@@ -3902,88 +4137,6 @@ fn direct_convert_audio_frame(
     }))
 }
 
-/// Converts one NVDEC CUDA frame into the CUDA output tensor via NPP.
-/// Returns `None` when the frame is dropped (before the seek start, or no
-/// storage left).
-fn direct_convert_cuda_frame(
-    converter: &cuda::CudaNv12ToRgb,
-    frame: &AVFrame,
-    frame_data: &mut tch::Tensor,
-    frame_data_ptr: &mut usize,
-    frame_pts: &mut Vec<f64>,
-    time_base: AVRational,
-    seek: &Seek,
-) -> Result<Option<Frame>, anyhow::Error> {
-    if frame.format != ffi::AV_PIX_FMT_CUDA {
-        return Err(anyhow!(
-            "expected a CUDA frame on the GPU-resident path, got pixel format {}",
-            frame.format
-        ));
-    }
-    if frame.width != converter.dst_width || frame.height != converter.dst_height {
-        return Err(anyhow!(
-            "CUDA frame is {}x{} but the output tensor expects {}x{}",
-            frame.width,
-            frame.height,
-            converter.dst_width,
-            converter.dst_height
-        ));
-    }
-    if frame.linesize[0] != frame.linesize[1] {
-        return Err(anyhow!(
-            "NV12 frame has unequal Y/UV pitches ({} vs {})",
-            frame.linesize[0],
-            frame.linesize[1]
-        ));
-    }
-
-    let pts_seconds = pts_to_seconds(frame.pts, time_base);
-    if let Seek {
-        start_time: Some(start_time),
-        ..
-    } = seek
-    {
-        if pts_seconds < *start_time {
-            log::debug!(
-                "Frame PTS {} is less than start time {}, dropping...",
-                pts_seconds,
-                start_time
-            );
-            return Ok(None);
-        }
-    }
-
-    let capacity = frame_data.size().first().copied().unwrap_or(0);
-    if *frame_data_ptr as i64 >= capacity {
-        // Mirrors the other direct paths: the storage estimate can be off by
-        // a frame near the end of the stream.
-        log::warn!("Insufficient storage available for decoded frames, dropping frame");
-        return Ok(None);
-    }
-
-    let dest = frame_data
-        .f_i(*frame_data_ptr as i64..*frame_data_ptr as i64 + 1)
-        .context("Failed to slice destination tensor")?;
-    converter
-        .convert_frame(
-            frame.data[0] as *const u8,
-            frame.data[1] as *const u8,
-            frame.linesize[0],
-        )
-        .into_dst(dest.data_ptr() as *mut u8)?;
-    *frame_data_ptr += 1;
-    frame_pts.push(pts_seconds);
-
-    Ok(Some(Frame::Video {
-        width: converter.dst_width,
-        height: converter.dst_height,
-        pts: frame.pts,
-        best_effort_timestamp: frame.best_effort_timestamp,
-        data: dest,
-        time_base,
-    }))
-}
-
 fn convert_frame_to_tensor(
     stream_type: StreamType,
     frame: &AVFrame,
@@ -4578,6 +4731,15 @@ pub struct VideoFilterConfig {
     source_color: SourceColorInfo,
     /// CUDA ordinal for GPU-resident output (frames stay on the GPU).
     device: Option<i32>,
+    /// With `device`: pick, resize and convert on the GPU (see
+    /// [`gpu_pipeline_requested`]).
+    gpu_pipeline: bool,
+    /// With `gpu_pipeline`: the output rows are in host memory.
+    output_cpu: bool,
+    /// With `output_cpu`: the host memory is pinned.
+    pin_memory: bool,
+    /// The stream is full range (a `yuvj*` format or a "pc" range tag).
+    source_full_range: bool,
     /// How HDR sources are converted (tone-mapped SDR vs raw code values).
     hdr_mode: HdrMode,
     /// YUV->RGB conversion backend (resolved; see [`ColorConversion`]).
@@ -4760,6 +4922,30 @@ impl Display for VideoFilterConfig {
 }
 
 impl VideoFilterConfig {
+    /// The GPU pipeline's colour conversion for the stream decoded by
+    /// `dec_ctx`; a [`GpuUnsupported`] error when the GPU can't convert it.
+    fn gpu_stream_color(
+        &self,
+        dec_ctx: &AVCodecContext,
+    ) -> Result<gpu_pipeline::StreamColor, anyhow::Error> {
+        let hdr = self.source_color.is_hdr();
+        // As the CPU path's `setparams`: untagged HDR is BT.2020.
+        let colorspace = if hdr && dec_ctx.colorspace == ffi::AVCOL_SPC_UNSPECIFIED {
+            ffi::AVCOL_SPC_BT2020_NCL
+        } else {
+            dec_ctx.colorspace
+        };
+        let tonemap = if hdr && self.hdr_mode == HdrMode::Tonemap {
+            Some(gpu_pipeline::Tonemap {
+                transfer: gpu_pipeline::Transfer::new(dec_ctx.color_trc)?,
+                to_bt709: gpu_pipeline::primaries_to_bt709(dec_ctx.color_primaries)?,
+            })
+        } else {
+            None
+        };
+        gpu_pipeline::StreamColor::new(colorspace, self.source_full_range, tonemap)
+    }
+
     /// Whether frame-rate conversion runs in a [`MotionStage`] after the
     /// filter graph rather than inside it (the interpolating modes).
     fn uses_motion_stage(&self) -> bool {
@@ -4807,6 +4993,10 @@ impl Default for VideoFilterConfig {
             scene_cuts: Default::default(),
             number_of_threads: Default::default(),
             rotate: Default::default(),
+            gpu_pipeline: false,
+            output_cpu: false,
+            pin_memory: false,
+            source_full_range: false,
         }
     }
 }
@@ -5116,21 +5306,43 @@ fn init_filters(
             FilterConfig::Video(config) => {
                 let sizes = frame_data.size();
                 let (dst_height, dst_width) = (sizes[1], sizes[2]);
-                if let Some(device) = config.device {
-                    // GPU-resident output: NVDEC frames stay in CUDA memory
-                    // and NPP converts them into the CUDA output tensor. No
-                    // fallback exists (frames never reach the CPU), so this
-                    // path is not subject to AVTENSOR_DISABLE_DIRECT_PATH.
-                    let use_bt709 = dec_ctx.colorspace == ffi::AVCOL_SPC_BT709;
+                if let (Some(device), true) = (config.device, config.gpu_pipeline) {
                     log::debug!(
-                        "Using the CUDA NPP path for stream {stream_index} on device {device}"
+                        "Using the GPU pipeline for stream {stream_index} on device {device}"
                     );
-                    DirectPath::CudaConvert(cuda::CudaNv12ToRgb::new(
+                    let mut pipeline = gpu_pipeline::GpuPipeline::new(
                         device,
-                        use_bt709,
-                        dst_width as i32,
-                        dst_height as i32,
-                    )?)
+                        config.gpu_stream_color(&dec_ctx)?,
+                        (dst_height, dst_width),
+                        config.frame_rate,
+                        config.output_cpu,
+                        config.pin_memory,
+                        dec_ctx.bits_per_raw_sample,
+                    )?;
+                    let extradata = if dec_ctx.extradata.is_null() || dec_ctx.extradata_size <= 0 {
+                        &[][..]
+                    } else {
+                        // SAFETY: extradata holds extradata_size bytes while the
+                        // codec context lives; read here only.
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                dec_ctx.extradata,
+                                dec_ctx.extradata_size as usize,
+                            )
+                        }
+                    };
+                    pipeline.set_bitstream(
+                        dec_ctx.codec_id,
+                        extradata,
+                        container_hdr_metadata(&dec_ctx),
+                    );
+                    if !is_hw_decoder(&dec_ctx) {
+                        // Chosen in open_video_stream: decode on NVDEC directly.
+                        let mut codecpar = rsmpeg::avcodec::AVCodecParameters::new();
+                        codecpar.from_context(&dec_ctx);
+                        pipeline.use_nvdec(&codecpar)?;
+                    }
+                    DirectPath::GpuPipeline(Box::new(pipeline))
                 } else if !is_hw_decoder(&dec_ctx)
                     && DirectVideoScaler::is_eligible(config, dst_width, dec_ctx.colorspace)
                 {
@@ -7040,6 +7252,7 @@ mod tests {
             scene_cuts: SceneCuts::Detect,
             number_of_threads: None,
             rotate: vec![],
+            ..Default::default()
         },
         "setparams=colorspace=bt2020nc,fps=24,scale=width=1920:height=1080,zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:range=tv,format=pix_fmts=rgb24";
         "HDR with fps and scale options"
@@ -9495,6 +9708,9 @@ mod tests {
                 end_time: None,
                 video_stream: Some(VideoStreamRequest {
                     hardware_acceleration: Some(true),
+                    // zimg, like the GPU conversion, interpolates chroma;
+                    // swscale's fast path differs from both on sharp edges.
+                    color_conversion: Some(ColorConversion::Accurate),
                     ..Default::default()
                 }),
                 audio_streams: None,
@@ -9524,7 +9740,8 @@ mod tests {
         assert_eq!(cpu_data.size(), gpu_data.size());
         assert_eq!(cpu[0].frame_pts, gpu[0].frame_pts);
 
-        // NPP and swscale round differently; require close, not identical.
+        // The GPU conversion and swscale round differently; require close,
+        // not identical.
         let diff = gpu_data
             .to_device(tch::Device::Cpu)
             .to_kind(tch::Kind::Float)
@@ -10287,7 +10504,7 @@ mod tests {
         Ok(())
     }
 
-    /// GPU-resident output converts with NPP, so an explicit accurate
+    /// The GPU pipeline has no zimg path, so an explicit accurate
     /// conversion is rejected before any CUDA machinery is touched.
     #[test]
     fn test_device_with_accurate_conversion_is_rejected() -> anyhow::Result<()> {
@@ -10453,19 +10670,22 @@ mod tests {
         init_logger();
         let test_video = generate_test_video_file(&TestVideoParameters::default())?;
         let path = test_video.path().to_str().unwrap();
-        let request = VideoStreamRequest {
-            resize_filter: Some(ResizeFilter::Area),
-            device: Some(0),
-            ..Default::default()
-        };
-        let err = match decode_downscaled(path, request) {
-            Ok(_) => anyhow::bail!("expected the request to be rejected"),
-            Err(err) => err,
-        };
-        assert!(
-            format!("{err:#}").contains("does not support resize_filter"),
-            "unexpected error: {err:#}"
-        );
+        // Only antialiased bilinear runs on the GPU pipeline.
+        {
+            let request = VideoStreamRequest {
+                resize_filter: Some(ResizeFilter::Area),
+                device: Some(0),
+                ..Default::default()
+            };
+            let err = match decode_downscaled(path, request) {
+                Ok(_) => anyhow::bail!("expected the request to be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                format!("{err:#}").contains("other kernels are not supported"),
+                "unexpected error: {err:#}"
+            );
+        }
         Ok(())
     }
 

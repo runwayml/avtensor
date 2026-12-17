@@ -239,7 +239,7 @@ pub fn generate_xyz12_video_file() -> Result<NamedTempFile, anyhow::Error> {
 }
 
 /// Runs an ffmpeg command, failing loudly on a non-zero exit.
-fn run_ffmpeg(args: &[&str]) -> Result<(), anyhow::Error> {
+pub fn run_ffmpeg(args: &[&str]) -> Result<(), anyhow::Error> {
     let status = Command::new(get_ffmpeg_binary())
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(args)

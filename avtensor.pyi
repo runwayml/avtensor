@@ -21,6 +21,14 @@ class OutputLimitExceededError(ValueError):
 class ResizeRequestError(ValueError):
     """resize_filter/resize_params are invalid for the request; raised before the input is opened."""
 
+class GpuUnsupportedError(ValueError):
+    """The stream can't be decoded with `device` but the CPU path decodes it.
+
+    E.g. a codec or chroma format NVDEC lacks (ProRes, 4:2:2, 10-bit H.264 on
+    many GPUs), a colour matrix the GPU conversion doesn't implement, or
+    autorotate on a rotated stream. Retry the same request without `device`.
+    """
+
 ResizeFilter = Literal[
     "nearest",
     "fast_bilinear",
@@ -68,10 +76,36 @@ class VideoStreamRequest:
     # "NCHW" (default, [T, C, H, W], a non-contiguous view) or "NHWC"
     # ([T, H, W, C], contiguous).
     dimension_order: str | None
-    # "cuda" or "cuda:N": keep decoded frames on the GPU. Implies
-    # hardware_acceleration (an explicit False is an error). The returned
-    # tensor is CUDA-resident; frames are never copied to system memory.
+    # "cuda" (ordinal 0) or "cuda:N": decode on NVDEC and convert on the GPU
+    # (fps selection, resize, the stream's matrix and range, HDR tone
+    # mapping), in bounded chunks. Implies hardware_acceleration (an explicit
+    # False is an error). The tensor is on that GPU unless output_device="cpu".
+    # H.264/HEVC/VP9/AV1 4:2:0 decode on NVDEC directly at native size; other
+    # codecs go through FFmpeg's *_cuvid decoders. A codec the GPU's NVDEC
+    # lacks (e.g. AV1 on H100) raises GpuUnsupportedError. width/height: with
+    # resize_filter="bilinear" (the only kernel), an antialiased bilinear
+    # resize on the GPU after the native-size decode; without resize_filter,
+    # NVDEC's own scaler (softer; even, strictly smaller sizes only). uint8
+    # only, so hdr_mode="raw" is quantised to 8 bits: for the HDR signal,
+    # decode on the CPU with dtype="float32". Not supported: fps_conversion
+    # other than "nearest", fps_mode="cli", color_conversion="accurate".
+    # Streams the GPU can't decode raise GpuUnsupportedError (retry without
+    # device). The calling thread's CUDA context is left as it was. GPU memory
+    # beyond the output: at most about 1.5 GB of conversion scratch up to 4K
+    # (larger frames convert one at a time and can need more), plus NVDEC's
+    # decode surfaces.
     device: str | None
+    # Where frames end up when `device` is set: "cpu" (host memory) or
+    # the decode device (default; "cuda"/"cuda:N" naming the same ordinal).
+    output_device: str | None
+    # With output_device="cpu": return pinned (page-locked) memory, for an
+    # asynchronous .to("cuda", non_blocking=True) in the same process. Off by
+    # default: pinned memory comes from torch's caching host allocator, which
+    # rounds blocks up to a power of two and keeps freed blocks cached
+    # (torch._C._host_emptyCache() releases them), so it holds about twice the
+    # output and keeps it after the tensor is freed. If the frames go to a GPU
+    # anyway, keeping them there (no output_device) avoids both copies.
+    pin_memory: bool | None
     # "uint8" (default) or "float32". float32 decodes to planar float in
     # [0, 1] (NCHW-contiguous), preserving the depth of 10/12-bit sources.
     dtype: str | None
@@ -79,7 +113,8 @@ class VideoStreamRequest:
     # tone maps to an SDR BT.709 preview; "raw" preserves the source's code
     # values (tagged matrix/range only — transfer function untouched). Use
     # "raw" when you need the actual HDR signal, e.g. training on PQ
-    # masters or colorimetric measurement.
+    # masters or colorimetric measurement (with dtype="float32", on the CPU:
+    # device output is uint8).
     hdr_mode: Literal["tonemap", "raw"] | None
     # YUV->RGB conversion: "fast" (libswscale's default path) or "accurate"
     # (zimg: exact float output, round-to-nearest uint8). Defaults to "fast"
@@ -97,8 +132,8 @@ class VideoStreamRequest:
     # that library lacks is an error. "accurate" with fps_conversion=
     # "blend"/"motion", and float32 without color_conversion, accept only
     # nearest, bilinear, bicubic and lanczos (the library depends on the
-    # source or build). Ignored without width/height; an error with
-    # device="cuda" even then; with hardware_acceleration=True the whole
+    # source or build). Ignored without width/height. With device, only
+    # "bilinear" (see device); with hardware_acceleration=True the whole
     # resize runs on the CPU.
     resize_filter: ResizeFilter | None
     # Kernel parameters; need resize_filter, an error for a kernel that does
@@ -144,6 +179,8 @@ class VideoStreamRequest:
         hardware_acceleration: bool | None = None,
         dimension_order: str | None = None,
         device: str | None = None,
+        output_device: str | None = None,
+        pin_memory: bool | None = None,
         dtype: str | None = None,
         hdr_mode: Literal["tonemap", "raw"] | None = None,
         color_conversion: Literal["fast", "accurate"] | None = None,

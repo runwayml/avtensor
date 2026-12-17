@@ -295,27 +295,55 @@ decodes can saturate them (software decode scales with cores instead). NVDEC
 H.264 supports only 4:2:0 chroma. Requires an NVIDIA GPU and an FFmpeg build
 with cuvid support.
 
-#### GPU-resident output
+#### GPU decoding (`device`)
 
-With `device`, frames never leave the GPU: the returned tensor is
-CUDA-resident, and NV12 → RGB conversion runs on the device (NPP), so the
-GPU→CPU transfer and CPU color conversion disappear. `device` implies
-`hardware_acceleration`.
+With `device`, frames are decoded on NVDEC and converted on the GPU: fps
+selection, resize and YUV → RGB with the stream's own matrix and range, plus
+HDR tone mapping. The tensor stays on the GPU unless `output_device="cpu"`.
+`device` implies `hardware_acceleration`.
 
 ```python
-request.video_stream = VideoStreamRequest(device="cuda")  # tensor lands on cuda:0
+from avtensor import GpuUnsupportedError
+
+video = dict(fps=8, width=256, height=144, resize_filter="bilinear")
+try:
+    request.video_stream = VideoStreamRequest(device="cuda", **video)
+    out = decode_asset(request)  # tensor on cuda:0
+except GpuUnsupportedError:
+    request.video_stream = VideoStreamRequest(**video)  # same request on the CPU
+    out = decode_asset(request)
 ```
 
-Constraints on this path:
+- H.264, HEVC, VP9 and AV1 (4:2:0, 8-12 bit) decode on NVDEC directly at
+  their native size. Other codecs go through FFmpeg's `*_cuvid` decoders.
+  A codec the GPU's NVDEC lacks (AV1 on H100, for one) raises
+  `GpuUnsupportedError`.
+- `width`/`height` with `resize_filter="bilinear"` (the only kernel) resize
+  on the GPU after the native-size decode. Without `resize_filter`, NVDEC's
+  own scaler produces them: softer, even and strictly smaller sizes only.
+- Output is uint8. `hdr_mode="raw"` is quantised to 8 bits, so decode the
+  HDR signal on the CPU with `dtype="float32"`.
+- `fps_conversion` other than `"nearest"`, `fps_mode="cli"` and
+  `color_conversion="accurate"` are rejected.
+- Streams the GPU can't decode raise `GpuUnsupportedError` (a
+  `ValueError`): a codec or chroma format NVDEC lacks, a colour matrix the GPU
+  conversion doesn't implement, or `autorotate` on a rotated stream. Retry
+  without `device`.
+- Values may differ from the CPU path by a code value or two (bilinear vs
+  swscale resampling and rounding).
+- The calling thread's CUDA context is restored after the decode.
+- GPU memory per decode, besides the output tensor: about 1.5 GB of
+  conversion scratch at most up to 4K (measured on 4K H.264: 1.5 GB at
+  native size, 0.9 GB resized to 448x252), plus NVDEC's decode surfaces.
+  Larger frames convert one at a time and can need more (an 8K HDR frame
+  alone exceeds the budget). Decoders are kept for reuse across decodes
+  (up to 16 idle, `AVTENSOR_NVDEC_IDLE_DECODERS`).
+- GPU output (no `output_device="cpu"`) is written after the work already
+  queued on the caller's current CUDA stream, and is complete when it is
+  returned.
 
-- `width`/`height` must both be set to an even, strictly smaller size
-  (NVDEC's own scaler) or both left unset.
-- `fps` resampling, HDR tone mapping and `autorotate` of a rotated stream
-  are unavailable; frames never reach the CPU filter graph.
-- Values may differ from the CPU path by ±1 (NPP vs swscale rounding).
-
-The CUDA runtime and NPP libraries must be present at run time. They are
-`dlopen`ed, so CPU-only deployments carry no CUDA dependency.
+The CUDA driver is `dlopen`ed at decode time, so CPU-only deployments carry
+no CUDA dependency.
 
 ### Loudness normalization
 

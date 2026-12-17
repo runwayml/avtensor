@@ -94,19 +94,23 @@ const ALIGNMENT: usize = 64;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const HUGE_PAGE_THRESHOLD: usize = 64 << 20;
 
-fn empty_cpu_system(shape: &[i64], kind: Kind) -> Result<Tensor, anyhow::Error> {
-    let scalar_type = scalar_type(kind)?;
-    let numel = shape
+/// Bytes in a contiguous tensor of `shape` and `kind`.
+fn byte_size(shape: &[i64], kind: Kind) -> Result<usize, anyhow::Error> {
+    shape
         .iter()
         .try_fold(1usize, |acc, &dim| {
             usize::try_from(dim)
                 .ok()
                 .and_then(|dim| acc.checked_mul(dim))
         })
-        .ok_or_else(|| anyhow!("invalid output shape {shape:?}"))?;
-    let bytes = numel
+        .ok_or_else(|| anyhow!("invalid output shape {shape:?}"))?
         .checked_mul(kind.elt_size_in_bytes())
-        .ok_or_else(|| anyhow!("output shape {shape:?} overflows usize"))?;
+        .ok_or_else(|| anyhow!("output shape {shape:?} overflows usize"))
+}
+
+fn empty_cpu_system(shape: &[i64], kind: Kind) -> Result<Tensor, anyhow::Error> {
+    let scalar_type = scalar_type(kind)?;
+    let bytes = byte_size(shape, kind)?;
     if bytes == 0 {
         // Nothing to own; torch handles empty tensors without allocating.
         return Tensor::f_empty(shape, (kind, Device::Cpu)).map_err(Into::into);
@@ -277,6 +281,123 @@ extern "C" {
     ) -> *mut c_char;
 
     fn avtensor_trim_storage(t: *const torch_sys::C_tensor, nbytes: usize) -> *mut c_char;
+    fn avtensor_side_stream(device: i8, id: *mut i64, handle: *mut *mut c_void) -> *mut c_char;
+    fn avtensor_exchange_stream(device: i8, id: i64, previous: *mut i64) -> *mut c_char;
+    fn avtensor_synchronize_stream(device: i8, id: i64) -> *mut c_char;
+    fn avtensor_wait_stream(device: i8, waiter: i64, waited: i64) -> *mut c_char;
+    fn avtensor_copy_(
+        dst: *const torch_sys::C_tensor,
+        src: *const torch_sys::C_tensor,
+        non_blocking: bool,
+    ) -> *mut c_char;
+
+    fn avtensor_empty_pinned(
+        sizes: *const i64,
+        ndim: usize,
+        scalar_type: i32,
+        err: *mut *mut c_char,
+    ) -> *mut torch_sys::C_tensor;
+}
+
+/// The host output tensor for frames decoded on the GPU
+/// (`output_device="cpu"`); fill it with [`copy_to_host`].
+///
+/// By default it is ordinary memory of exactly its size, freed to the OS with
+/// the tensor, and each thread copies through one reused pinned staging
+/// buffer, so nothing is pinned per decode. With `pin_memory` it is pinned by
+/// torch's caching host allocator, as `tensor.pin_memory()` is: faster to
+/// copy to a GPU, but blocks are rounded up to a power of two and freed
+/// blocks stay cached (`torch._C._host_emptyCache()` releases them), so a
+/// batch of decodes holds about twice its size in pinned memory.
+pub fn empty_host_output(
+    shape: &[i64],
+    kind: Kind,
+    pin_memory: bool,
+) -> Result<Tensor, anyhow::Error> {
+    if pin_memory {
+        empty_pinned(shape, kind)
+    } else {
+        empty(shape, kind, Device::Cpu)
+    }
+}
+
+thread_local! {
+    /// This thread's pinned staging buffer for unpinned host outputs; grows
+    /// to the largest chunk copied and is reused.
+    static STAGING: std::cell::RefCell<Option<Tensor>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Copies `src` (on the current CUDA stream) into `dst`, a tensor from
+/// [`empty_host_output`] with the same `pin_memory`. Into pinned memory every
+/// copy but the `last` is asynchronous, and the last waits for all of them
+/// (same stream); copies through the staging buffer are synchronous.
+pub fn copy_to_host(
+    dst: &Tensor,
+    src: &Tensor,
+    last: bool,
+    pin_memory: bool,
+) -> Result<(), anyhow::Error> {
+    if pin_memory {
+        return copy_into(dst, src, !last);
+    }
+    let bytes = byte_size(&dst.size(), dst.kind())?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    STAGING.with(|cell| {
+        let mut staging = cell.borrow_mut();
+        if staging.as_ref().is_none_or(|t| t.numel() < bytes) {
+            *staging = None;
+            *staging = Some(empty_pinned(&[bytes as i64], Kind::Uint8)?);
+        }
+        let view = staging
+            .as_ref()
+            .expect("allocated above")
+            .f_narrow(0, 0, bytes as i64)?
+            .f_view_dtype(dst.kind())?
+            .f_view(dst.size().as_slice())?;
+        copy_into(&view, src, false)?;
+        if dst.is_contiguous() {
+            // A plain memcpy on this thread: torch's CPU copy fans out to its
+            // intra-op pool, which cost ~10 more cores per batch of decodes.
+            // SAFETY: both buffers are contiguous, `bytes` long and distinct;
+            // the synchronous copy above has finished writing `view`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    view.data_ptr() as *const u8,
+                    dst.data_ptr() as *mut u8,
+                    bytes,
+                )
+            };
+        } else {
+            dst.shallow_clone().f_copy_(&view)?;
+        }
+        Ok(())
+    })
+}
+
+/// An uninitialised contiguous CPU tensor in pinned (page-locked) memory,
+/// from torch's caching host allocator, as `torch.empty(...,
+/// pin_memory=True)` allocates: the target of asynchronous device copies.
+pub fn empty_pinned(shape: &[i64], kind: Kind) -> Result<Tensor, anyhow::Error> {
+    let mut err: *mut c_char = ptr::null_mut();
+    // SAFETY: `shape` outlives the call; the shim returns a new tensor or
+    // null with a malloc'd message.
+    unsafe {
+        let tensor =
+            avtensor_empty_pinned(shape.as_ptr(), shape.len(), scalar_type(kind)?, &mut err);
+        if tensor.is_null() {
+            let message = if err.is_null() {
+                "unknown error".to_owned()
+            } else {
+                let message = CStr::from_ptr(err).to_string_lossy().into_owned();
+                libc::free(err as *mut c_void);
+                message
+            };
+            bail!("pinned at::empty failed for shape {shape:?}: {message}");
+        }
+        Ok(Tensor::from_ptr(tensor))
+    }
 }
 
 /// Grows `tensor` (contiguous, at the start of its storage) to `rows` rows
@@ -388,6 +509,69 @@ unsafe fn tensor_from_blob(
         bail!("at::from_blob failed for shape {shape:?}: {message}");
     }
     Ok(Tensor::from_ptr(tensor))
+}
+
+/// This thread's side stream on CUDA `device`, from torch's pool and kept for
+/// the thread's lifetime: its torch stream id and its `cudaStream_t`.
+pub fn side_stream(device: i8) -> Result<(i64, *mut c_void), anyhow::Error> {
+    let (mut id, mut handle) = (0i64, std::ptr::null_mut());
+    // SAFETY: the shim writes both outputs or returns an error.
+    let err = unsafe { avtensor_side_stream(device, &mut id, &mut handle) };
+    check_shim_error(err, "getting a CUDA stream")?;
+    Ok((id, handle))
+}
+
+/// Makes stream `id` torch's current stream on CUDA `device` until dropped,
+/// then restores the stream it replaced.
+pub struct StreamGuard {
+    device: i8,
+    previous: i64,
+}
+
+impl StreamGuard {
+    pub fn new(device: i8, id: i64) -> Result<Self, anyhow::Error> {
+        let mut previous = 0i64;
+        // SAFETY: the shim writes `previous` or returns an error.
+        let err = unsafe { avtensor_exchange_stream(device, id, &mut previous) };
+        check_shim_error(err, "setting the CUDA stream")?;
+        Ok(Self { device, previous })
+    }
+
+    /// The stream this guard replaced (the caller's).
+    pub fn previous(&self) -> i64 {
+        self.previous
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let mut replaced = 0i64;
+        // SAFETY: as in `new`; restoring a stream torch handed out.
+        let err = unsafe { avtensor_exchange_stream(self.device, self.previous, &mut replaced) };
+        let _ = check_shim_error(err, "restoring the CUDA stream");
+    }
+}
+
+/// Blocks until the work queued on stream `id` of CUDA `device` has finished.
+pub fn synchronize_stream(device: i8, id: i64) -> Result<(), anyhow::Error> {
+    // SAFETY: plain values in, an error message or null out.
+    let err = unsafe { avtensor_synchronize_stream(device, id) };
+    check_shim_error(err, "synchronizing a CUDA stream")
+}
+
+/// Makes stream `waiter` of CUDA `device` wait, on the GPU, for the work
+/// queued so far on its stream `waited` (torch stream ids).
+pub fn wait_stream(device: i8, waiter: i64, waited: i64) -> Result<(), anyhow::Error> {
+    // SAFETY: plain values in, an error message or null out.
+    let err = unsafe { avtensor_wait_stream(device, waiter, waited) };
+    check_shim_error(err, "ordering CUDA streams")
+}
+
+/// `dst.copy_(src, non_blocking)` (tch's `copy_` is always blocking).
+pub fn copy_into(dst: &Tensor, src: &Tensor, non_blocking: bool) -> Result<(), anyhow::Error> {
+    // SAFETY: both tensors are live for the call.
+    let err = unsafe { avtensor_copy_(dst.as_ptr(), src.as_ptr(), non_blocking) };
+    check_shim_error(err, "copying a tensor")
 }
 
 #[cfg(test)]
