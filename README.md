@@ -410,10 +410,22 @@ limit](#output-size-limit) applies to it.
 
 Returns the asset's stream layout without decoding it: a dict with
 `format_name`, `duration_s`, `video_streams` (each with `index`, coded
-`width`/`height`, `fps`, `codec_name`, `duration_s`, `duration_source`,
-`nb_frames`, `rotation`, `sample_aspect_ratio`) and `audio_streams` (each with
-`index`, `sample_rate`, `channels`, `codec_name`, `duration_s`,
-`duration_source`). Stream durations fall back to the container duration
+`width`/`height`, `fps`, `average_fps`, `codec_name`, `duration_s`,
+`duration_source`, `nb_frames`, `rotation`, `sample_aspect_ratio`) and
+`audio_streams` (each with `index`, `sample_rate`, `channels`, `codec_name`,
+`duration_s`, `duration_source`).
+
+- `fps` is FFmpeg's estimate. Its `av_guess_frame_rate` function starts with
+  the stream's base rate (`r_frame_rate`). It may use the stream average if
+  the base rate is unusually high, or the codec's rate for codecs that
+  support interlaced video.
+- `average_fps` is the stream average reported by FFmpeg (`avg_frame_rate`)
+  in frames per second, or `None` when unavailable.
+
+For example, a video with 10 frames in the first second and 5 in the next
+can report `fps=10.0` and `average_fps=7.5`.
+
+Stream durations fall back to the container duration
 (`duration_source="container"`, e.g. Matroska/WebM). `sample_aspect_ratio` is
 reported but not applied by the decoder. `rotation` is the stream's display
 matrix (counterclockwise degrees); the decoder applies it only with
