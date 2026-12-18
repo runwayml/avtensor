@@ -295,10 +295,12 @@ class VideoStreamMetadata(TypedDict):
     # or autorotate turns the frame by 90/270 degrees (swapping them).
     width: int
     height: int
-    # FFmpeg's guessed frame rate, falling back to the stream average.
+    # FFmpeg starts with the stream's base rate (`r_frame_rate`) and may
+    # choose the stream average or codec rate instead. If FFmpeg returns
+    # no estimate, AVTensor falls back to the stream average.
     fps: float
-    # FFmpeg's stream average in frames per second, if available.
-    avg_frame_rate: float | None
+    # FFmpeg's `avg_frame_rate` in frames per second, if available.
+    average_fps: float | None
     codec_name: str
     duration_s: float | None
     duration_source: DurationSource

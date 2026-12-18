@@ -1181,10 +1181,12 @@ pub struct ProbedVideoStream {
     /// or `autorotate` turns the frame by 90°/270° (it then outputs
     /// `width`).
     pub height: i32,
-    /// FFmpeg's guessed frame rate, falling back to the stream average.
+    /// FFmpeg starts with the stream's base rate (`r_frame_rate`) and may
+    /// choose the stream average or codec rate instead. If FFmpeg returns
+    /// no estimate, AVTensor falls back to the stream average.
     pub fps: f64,
-    /// FFmpeg's stream average in frames per second, if available.
-    pub avg_frame_rate: Option<f64>,
+    /// FFmpeg's `avg_frame_rate` in frames per second, if available.
+    pub average_fps: Option<f64>,
     pub codec_name: String,
     pub duration_seconds: Option<f64>,
     pub duration_source: DurationSource,
@@ -1256,7 +1258,7 @@ fn probe_opened(input_format_context: &AVFormatContextInput) -> Result<ProbedMed
                     width: codecpar.width,
                     height: codecpar.height,
                     fps,
-                    avg_frame_rate: (avg.num > 0 && avg.den > 0).then(|| av_q2d(avg)),
+                    average_fps: (avg.num > 0 && avg.den > 0).then(|| av_q2d(avg)),
                     codec_name,
                     duration_seconds,
                     duration_source,
@@ -11056,7 +11058,7 @@ mod tests {
         assert_eq!(video.width as usize, params.width);
         assert_eq!(video.height as usize, params.height);
         assert!((video.fps - params.frame_rate).abs() < 1e-6);
-        assert_eq!(video.avg_frame_rate, Some(params.frame_rate));
+        assert_eq!(video.average_fps, Some(params.frame_rate));
 
         assert_eq!(probed.audio_streams.len(), 1);
         assert_eq!(

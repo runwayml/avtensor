@@ -410,14 +410,19 @@ limit](#output-size-limit) applies to it.
 
 Returns the asset's stream layout without decoding it: a dict with
 `format_name`, `duration_s`, `video_streams` (each with `index`, coded
-`width`/`height`, `fps`, `avg_frame_rate`, `codec_name`, `duration_s`,
+`width`/`height`, `fps`, `average_fps`, `codec_name`, `duration_s`,
 `duration_source`, `nb_frames`, `rotation`, `sample_aspect_ratio`) and
 `audio_streams` (each with `index`, `sample_rate`, `channels`, `codec_name`,
 `duration_s`, `duration_source`).
 
-`fps` is FFmpeg's guessed frame rate, falling back to the stream average.
-`avg_frame_rate` is the stream average reported by FFmpeg in frames per second,
-or `None` when unavailable. The two can differ for variable-frame-rate video.
+- `fps` is FFmpeg's estimate. It starts with the stream's base rate
+  (`r_frame_rate`) and may use the stream average or codec rate instead.
+  If FFmpeg returns no estimate, AVTensor falls back to the stream average.
+- `average_fps` is the stream average reported by FFmpeg (`avg_frame_rate`)
+  in frames per second, or `None` when unavailable.
+
+For example, a video with 10 frames in the first second and 5 in the next
+can report `fps=10.0` and `average_fps=7.5`.
 
 Stream durations fall back to the container duration
 (`duration_source="container"`, e.g. Matroska/WebM). `sample_aspect_ratio` is

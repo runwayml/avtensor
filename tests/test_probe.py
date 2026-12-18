@@ -40,9 +40,9 @@ class ProbeTests(unittest.TestCase):
     def test_average_can_differ_from_fps(self):
         stream = probe_variable_rate_video("mp4")
         self.assertEqual(stream["fps"], 10.0)
-        self.assertEqual(stream["avg_frame_rate"], 7.5)
+        self.assertEqual(stream["average_fps"], 7.5)
 
     def test_missing_average_is_not_guessed(self):
         stream = probe_variable_rate_video("nut")
         self.assertEqual(stream["fps"], 10.0)
-        self.assertIsNone(stream["avg_frame_rate"])
+        self.assertIsNone(stream["average_fps"])
