@@ -16,6 +16,7 @@ pyo3::create_exception!(avtensor, MissingStreamError, PyValueError);
 pyo3::create_exception!(avtensor, DecoderUnavailableError, PyValueError);
 pyo3::create_exception!(avtensor, OutputLimitExceededError, PyValueError);
 pyo3::create_exception!(avtensor, ResizeRequestError, PyValueError);
+pyo3::create_exception!(avtensor, GpuUnsupportedError, PyValueError);
 
 fn request_error(error: anyhow::Error) -> PyErr {
     let message = format!("Failed to convert request: {error:?}");
@@ -34,6 +35,7 @@ enum MediaErrorKind {
     MissingStream,
     DecoderUnavailable,
     OutputLimitExceeded,
+    GpuUnsupported,
 }
 
 fn media_error_kind(error: &anyhow::Error) -> Option<MediaErrorKind> {
@@ -43,6 +45,9 @@ fn media_error_kind(error: &anyhow::Error) -> Option<MediaErrorKind> {
     for cause in error.chain() {
         if cause.is::<decoder::OutputLimitExceeded>() {
             return Some(MediaErrorKind::OutputLimitExceeded);
+        }
+        if cause.is::<decoder::GpuUnsupported>() {
+            return Some(MediaErrorKind::GpuUnsupported);
         }
         match cause.downcast_ref::<StreamSelectionError>() {
             Some(StreamSelectionError::MissingStream(_)) => {
@@ -73,6 +78,7 @@ fn media_error(operation: &str, error: anyhow::Error) -> PyErr {
         Some(MediaErrorKind::MissingStream) => MissingStreamError::new_err(message),
         Some(MediaErrorKind::DecoderUnavailable) => DecoderUnavailableError::new_err(message),
         Some(MediaErrorKind::OutputLimitExceeded) => OutputLimitExceededError::new_err(message),
+        Some(MediaErrorKind::GpuUnsupported) => GpuUnsupportedError::new_err(message),
         None => PyValueError::new_err(message),
     }
 }
@@ -140,15 +146,22 @@ pub struct VideoStreamRequest {
     /// applied).
     #[pyo3(get, set)]
     dimension_order: Option<String>,
-    /// Keep decoded frames on the GPU: "cuda" or "cuda:N". Requires
-    /// `hardware_acceleration=True`. The returned tensor is CUDA-resident
-    /// (NV12 -> RGB conversion runs on the GPU via NPP); frames are never
-    /// copied to system memory. `width`/`height` must both be set to an
-    /// even, strictly-downscaled size (NVDEC's scaler) or both unset; `fps`,
-    /// HDR tone mapping and `autorotate` of a rotated stream are not
-    /// supported on this path.
+    /// Decode on the GPU: "cuda" (ordinal 0) or "cuda:N". See `device` in
+    /// `avtensor.pyi` for what the GPU path supports; streams it can't
+    /// decode raise `GpuUnsupportedError`.
     #[pyo3(get, set)]
     device: Option<String>,
+    /// Where the frames end up when `device` is set: "cpu" (host memory,
+    /// copied back chunk by chunk as frames are converted) or the default,
+    /// the decode device ("cuda" or "cuda:N" naming the same ordinal).
+    #[pyo3(get, set)]
+    output_device: Option<String>,
+    /// With `output_device="cpu"`: return pinned (page-locked) memory, for an
+    /// asynchronous copy to a GPU in the same process. Off by default: pinned
+    /// memory comes from torch's caching host allocator, which holds about
+    /// twice the output and keeps it after the tensor is freed.
+    #[pyo3(get, set)]
+    pin_memory: Option<bool>,
     /// Element type of the decoded video tensor: "uint8" (the default) or
     /// "float32". With "float32", frames are converted to 16-bit RGB by
     /// FFmpeg and returned as float32 in [0, 1], preserving the full depth
@@ -251,7 +264,7 @@ impl VideoStreamRequest {
 #[pymethods]
 impl VideoStreamRequest {
     #[new]
-    #[pyo3(signature = (*, index=None, width=None, height=None, fps=None, number_of_threads=None, hardware_acceleration=None, dimension_order=None, device=None, dtype=None, hdr_mode=None, color_conversion=None, resize_filter=None, resize_params=None, fps_conversion=None, scene_cuts=None, autorotate=None, fps_mode=None))]
+    #[pyo3(signature = (*, index=None, width=None, height=None, fps=None, number_of_threads=None, hardware_acceleration=None, dimension_order=None, device=None, output_device=None, pin_memory=None, dtype=None, hdr_mode=None, color_conversion=None, resize_filter=None, resize_params=None, fps_conversion=None, scene_cuts=None, autorotate=None, fps_mode=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn py_new(
         index: Option<usize>,
@@ -262,6 +275,8 @@ impl VideoStreamRequest {
         hardware_acceleration: Option<bool>,
         dimension_order: Option<String>,
         device: Option<String>,
+        output_device: Option<String>,
+        pin_memory: Option<bool>,
         dtype: Option<String>,
         hdr_mode: Option<String>,
         color_conversion: Option<String>,
@@ -281,6 +296,8 @@ impl VideoStreamRequest {
             hardware_acceleration,
             dimension_order,
             device,
+            output_device,
+            pin_memory,
             dtype,
             hdr_mode,
             color_conversion,
@@ -294,19 +311,54 @@ impl VideoStreamRequest {
     }
 }
 
+/// The ordinal of "cuda" (0) or "cuda:N".
+fn cuda_ordinal(device: &str) -> Option<i32> {
+    match device {
+        "cuda" => Some(0),
+        s => s.strip_prefix("cuda:")?.parse().ok(),
+    }
+}
+
 impl VideoStreamRequest {
     /// Parses `device` into a CUDA ordinal.
     fn device_ordinal(&self) -> Result<Option<i32>, anyhow::Error> {
-        match self.device.as_deref() {
-            None => Ok(None),
-            Some("cuda") => Ok(Some(0)),
-            Some(s) => match s.strip_prefix("cuda:").map(str::parse) {
-                Some(Ok(ordinal)) => Ok(Some(ordinal)),
-                _ => Err(anyhow::anyhow!(
-                    "device must be \"cuda\" or \"cuda:N\", got {s:?}"
-                )),
-            },
+        self.device
+            .as_deref()
+            .map(|s| {
+                cuda_ordinal(s).ok_or_else(|| {
+                    anyhow::anyhow!("device must be \"cuda\" or \"cuda:N\", got {s:?}")
+                })
+            })
+            .transpose()
+    }
+
+    /// Parses `output_device`: true for "cpu"; the decode device (or unset)
+    /// keeps the frames on the GPU.
+    fn output_cpu(&self) -> Result<bool, anyhow::Error> {
+        match self.output_device.as_deref() {
+            None => Ok(false),
+            Some("cpu") => {
+                if self.device.is_none() {
+                    return Err(anyhow::anyhow!("output_device needs device"));
+                }
+                Ok(true)
+            }
+            Some(s) if cuda_ordinal(s).is_some() && cuda_ordinal(s) == self.device_ordinal()? => {
+                Ok(false)
+            }
+            Some(s) => Err(anyhow::anyhow!(
+                "output_device must be \"cpu\" or the decode device, got {s:?}"
+            )),
         }
+    }
+
+    /// Validates `pin_memory`, which only applies to host output.
+    fn pin_memory_parsed(&self) -> Result<bool, anyhow::Error> {
+        let pin = self.pin_memory.unwrap_or(false);
+        if pin && !self.output_cpu()? {
+            return Err(anyhow::anyhow!("pin_memory needs output_device=\"cpu\""));
+        }
+        Ok(pin)
     }
 
     /// Parses `dtype` into the decoder enum.
@@ -329,6 +381,8 @@ impl VideoStreamRequest {
             number_of_threads: self.number_of_threads,
             hardware_acceleration: self.hardware_acceleration,
             device: self.device_ordinal()?,
+            output_cpu: self.output_cpu()?,
+            pin_memory: self.pin_memory_parsed()?,
             dtype: self.dtype_parsed()?,
             hdr_mode: decoder::HdrMode::try_from(self.hdr_mode.as_deref())?,
             color_conversion: self
@@ -1100,6 +1154,8 @@ fn decode_asset(
 
     // Release the GIL while decoding.
     py.detach(move || {
+        // Give the caller's thread back its CUDA context, however this returns.
+        let _cuda_context = decoder::CudaContextScope::enter();
         // Decode media.
         let decoded_streams = decode_media(request, s3_config)
             .map_err(|error| media_error("decode", error))?
@@ -1183,6 +1239,10 @@ fn avtensor(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "ResizeRequestError",
         m.py().get_type::<ResizeRequestError>(),
     )?;
+    m.add(
+        "GpuUnsupportedError",
+        m.py().get_type::<GpuUnsupportedError>(),
+    )?;
     m.add_function(wrap_pyfunction!(probe_asset, m)?)?;
     m.add_function(wrap_pyfunction!(plan_asset, m)?)?;
     m.add_function(wrap_pyfunction!(decode_asset, m)?)?;
@@ -1213,6 +1273,58 @@ mod tests {
     ) {
         let error = anyhow::Error::new(Wrapped(Wrapped(error))).context("preparing media");
         assert_eq!(media_error_kind(&error), expected);
+    }
+
+    #[test]
+    fn pin_memory_needs_host_output() {
+        let request = |output_device: Option<&str>, pin_memory: Option<bool>| {
+            super::VideoStreamRequest::py_new(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("cuda".to_owned()),
+                output_device.map(str::to_owned),
+                pin_memory,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(!request(Some("cpu"), None).pin_memory_parsed().unwrap());
+        assert!(request(Some("cpu"), Some(true))
+            .pin_memory_parsed()
+            .unwrap());
+        assert!(!request(None, Some(false)).pin_memory_parsed().unwrap());
+        assert!(request(None, Some(true)).pin_memory_parsed().is_err());
+        assert!(request(Some("cuda"), Some(true))
+            .pin_memory_parsed()
+            .is_err());
+    }
+
+    #[test]
+    fn output_device_compares_ordinals() {
+        assert_eq!(super::cuda_ordinal("cuda"), Some(0));
+        assert_eq!(super::cuda_ordinal("cuda:3"), Some(3));
+        assert_eq!(super::cuda_ordinal("cpu"), None);
+        assert_eq!(super::cuda_ordinal("cuda:x"), None);
+    }
+
+    #[test]
+    fn gpu_unsupported_has_its_own_kind() {
+        assert_wrapped_kind(
+            crate::decoder::GpuUnsupported("10-bit H.264".into()),
+            Some(MediaErrorKind::GpuUnsupported),
+        );
     }
 
     #[test]
