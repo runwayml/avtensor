@@ -821,8 +821,10 @@ pub struct VideoStreamMetadata {
     /// The coded height of the video stream in pixels (the output width
     /// when `autorotate` turns the frame by 90°/270°).
     height: usize,
-    /// The average frame rate of the video stream.
+    /// FFmpeg's guessed frame rate, falling back to the stream average.
     fps: f64,
+    /// FFmpeg's stream average in frames per second, if available.
+    avg_frame_rate: Option<f64>,
     /// FFmpeg codec name, e.g. "h264" or "vp9".
     codec_name: String,
     /// Stream duration in seconds, falling back to the container's.
@@ -1076,6 +1078,7 @@ fn probe_asset(
                 width: s.width.max(0) as usize,
                 height: s.height.max(0) as usize,
                 fps: s.fps,
+                avg_frame_rate: s.avg_frame_rate,
                 codec_name: s.codec_name,
                 duration_s: s.duration_seconds,
                 duration_source: duration_source_name(s.duration_source),

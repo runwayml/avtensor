@@ -295,7 +295,10 @@ class VideoStreamMetadata(TypedDict):
     # or autorotate turns the frame by 90/270 degrees (swapping them).
     width: int
     height: int
+    # FFmpeg's guessed frame rate, falling back to the stream average.
     fps: float
+    # FFmpeg's stream average in frames per second, if available.
+    avg_frame_rate: float | None
     codec_name: str
     duration_s: float | None
     duration_source: DurationSource

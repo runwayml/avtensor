@@ -410,10 +410,16 @@ limit](#output-size-limit) applies to it.
 
 Returns the asset's stream layout without decoding it: a dict with
 `format_name`, `duration_s`, `video_streams` (each with `index`, coded
-`width`/`height`, `fps`, `codec_name`, `duration_s`, `duration_source`,
-`nb_frames`, `rotation`, `sample_aspect_ratio`) and `audio_streams` (each with
-`index`, `sample_rate`, `channels`, `codec_name`, `duration_s`,
-`duration_source`). Stream durations fall back to the container duration
+`width`/`height`, `fps`, `avg_frame_rate`, `codec_name`, `duration_s`,
+`duration_source`, `nb_frames`, `rotation`, `sample_aspect_ratio`) and
+`audio_streams` (each with `index`, `sample_rate`, `channels`, `codec_name`,
+`duration_s`, `duration_source`).
+
+`fps` is FFmpeg's guessed frame rate, falling back to the stream average.
+`avg_frame_rate` is the stream average reported by FFmpeg in frames per second,
+or `None` when unavailable. The two can differ for variable-frame-rate video.
+
+Stream durations fall back to the container duration
 (`duration_source="container"`, e.g. Matroska/WebM). `sample_aspect_ratio` is
 reported but not applied by the decoder. `rotation` is the stream's display
 matrix (counterclockwise degrees); the decoder applies it only with
