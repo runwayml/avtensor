@@ -415,9 +415,10 @@ Returns the asset's stream layout without decoding it: a dict with
 `audio_streams` (each with `index`, `sample_rate`, `channels`, `codec_name`,
 `duration_s`, `duration_source`).
 
-- `fps` is FFmpeg's estimate. It starts with the stream's base rate
-  (`r_frame_rate`) and may use the stream average or codec rate instead.
-  If FFmpeg returns no estimate, AVTensor falls back to the stream average.
+- `fps` is FFmpeg's estimate. Its `av_guess_frame_rate` function starts with
+  the stream's base rate (`r_frame_rate`). It may use the stream average if
+  the base rate is unusually high, or the codec's rate for codecs that
+  support interlaced video.
 - `average_fps` is the stream average reported by FFmpeg (`avg_frame_rate`)
   in frames per second, or `None` when unavailable.
 

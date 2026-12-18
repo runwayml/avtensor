@@ -821,9 +821,9 @@ pub struct VideoStreamMetadata {
     /// The coded height of the video stream in pixels (the output width
     /// when `autorotate` turns the frame by 90°/270°).
     height: usize,
-    /// FFmpeg starts with the stream's base rate (`r_frame_rate`) and may
-    /// choose the stream average or codec rate instead. If FFmpeg returns
-    /// no estimate, AVTensor falls back to the stream average.
+    /// FFmpeg's `av_guess_frame_rate` starts with the base rate (`r_frame_rate`).
+    /// It may use the stream average if the base rate is unusually high,
+    /// or the codec's rate for codecs that support interlaced video.
     fps: f64,
     /// FFmpeg's `avg_frame_rate` in frames per second, if available.
     average_fps: Option<f64>,
