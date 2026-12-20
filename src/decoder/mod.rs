@@ -1922,6 +1922,11 @@ fn init_video_stream_context(
     video_filter.output_cpu = request.output_cpu;
     video_filter.pin_memory = request.pin_memory;
     video_filter.rotate = rotate;
+    video_filter.source_format = SourceFormat::new(
+        buffersrc_pixel_format(&decode_context),
+        decode_context.width,
+        decode_context.height,
+    );
     log::debug!("Source color info: {:?}", video_filter.source_color);
     if let (true, Some(device)) = (gpu_pipeline, request.device) {
         // Before the output is allocated: on a full GPU, a stream the GPU
@@ -1932,11 +1937,6 @@ fn init_video_stream_context(
             nvdec::check_supported(device, codecpar.codec_id)?;
         }
     }
-    video_filter.source_format = SourceFormat::new(
-        buffersrc_pixel_format(&decode_context),
-        decode_context.width,
-        decode_context.height,
-    );
     if let (Some(target), Some(source)) = (request.frame_rate, video_stream.guess_framerate()) {
         // Interpolation adds nothing when every output frame lands on a
         // source frame (48 -> 24), and for NTSC rate pairs (23.976 -> 24) it
@@ -3749,6 +3749,8 @@ impl DirectVideoScaler {
             check_matrix: config.source_color.is_hdr(),
             untagged_colorspace: if config.source_color.is_hdr() {
                 ffi::AVCOL_SPC_BT2020_NCL
+            } else if config.untagged_sdr_is_bt709() {
+                ffi::AVCOL_SPC_BT709
             } else {
                 ffi::AVCOL_SPC_UNSPECIFIED
             },
@@ -4781,12 +4783,22 @@ pub struct VideoFilterConfig {
     rotate: Vec<String>,
 }
 
+/// Standard HD threshold: streams >= 720p (landscape, portrait, or square
+/// >= 720x720) without a YUV matrix tag default to BT.709, matching browsers,
+/// QuickTime, and NLEs. SD streams (<720p, including 720x480/720x576 and their
+/// portrait rotations) keep BT.601.
+fn is_hd_dimensions(width: usize, height: usize) -> bool {
+    width.max(height) >= 1280 || width.min(height) >= 720
+}
+
 impl Display for VideoFilterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut filters = Vec::new();
         let hdr_defaults = self.source_color.hdr_defaults();
         if !hdr_defaults.is_empty() {
             filters.push(format!("setparams={}", hdr_defaults.join(":")));
+        } else if self.untagged_sdr_is_bt709() {
+            filters.push("setparams=colorspace=bt709".to_string());
         }
         // Nearest-frame selection runs first so dropped frames are never
         // scaled. The interpolating modes need every source frame and their
@@ -4916,10 +4928,12 @@ impl Display for VideoFilterConfig {
             } else {
                 format!("zscale={}", zscale_resize())
             };
-            // (`min` overrides frame tags, so it must not undo the HDR
-            // default set by `setparams`.)
-            let untagged = self.source_color.colorspace.is_none() && !self.source_color.is_hdr();
-            if !tonemap && (untagged || source.gray) {
+            // (`min` overrides frame tags, so it must not undo the HDR or HD
+            // BT.709 default set by `setparams`.)
+            let untagged_sd = self.source_color.colorspace.is_none()
+                && !self.source_color.is_hdr()
+                && !self.untagged_sdr_is_bt709();
+            if !tonemap && (untagged_sd || source.gray) {
                 zscale.push_str(":min=170m");
             }
             filters.push(zscale);
@@ -4940,6 +4954,16 @@ impl Display for VideoFilterConfig {
 }
 
 impl VideoFilterConfig {
+    /// Whether an untagged SDR stream should default to BT.709 (HD >= 720p)
+    /// rather than BT.601 (SD), matching browsers and NLEs across the direct,
+    /// filter-graph, and GPU decode paths.
+    fn untagged_sdr_is_bt709(&self) -> bool {
+        self.source_color.colorspace.is_none()
+            && !self.source_color.is_hdr()
+            && !self.source_format.gray
+            && is_hd_dimensions(self.source_format.width, self.source_format.height)
+    }
+
     /// The GPU pipeline's colour conversion for the stream decoded by
     /// `dec_ctx`; a [`GpuUnsupported`] error when the GPU can't convert it.
     fn gpu_stream_color(
@@ -4947,9 +4971,20 @@ impl VideoFilterConfig {
         dec_ctx: &AVCodecContext,
     ) -> Result<gpu_pipeline::StreamColor, anyhow::Error> {
         let hdr = self.source_color.is_hdr();
-        // As the CPU path's `setparams`: untagged HDR is BT.2020.
-        let colorspace = if hdr && dec_ctx.colorspace == ffi::AVCOL_SPC_UNSPECIFIED {
-            ffi::AVCOL_SPC_BT2020_NCL
+        // Match the CPU path's `setparams`: untagged HDR is BT.2020, untagged
+        // HD SDR is BT.709, and untagged SD SDR stays BT.601.
+        let colorspace = if dec_ctx.colorspace == ffi::AVCOL_SPC_UNSPECIFIED {
+            if hdr {
+                ffi::AVCOL_SPC_BT2020_NCL
+            } else if is_hd_dimensions(
+                dec_ctx.width.max(0) as usize,
+                dec_ctx.height.max(0) as usize,
+            ) && !self.source_format.gray
+            {
+                ffi::AVCOL_SPC_BT709
+            } else {
+                dec_ctx.colorspace
+            }
         } else {
             dec_ctx.colorspace
         };
@@ -7286,6 +7321,31 @@ mod tests {
         },
         "zscale=f=bicubic,format=gbrp,format=pix_fmts=rgb24";
         "accurate conversion of a tagged source quantizes in zscale"
+    )]
+    #[test_case(
+        VideoFilterConfig {
+            source_format: SourceFormat {
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        "setparams=colorspace=bt709,format=pix_fmts=rgb24";
+        "untagged HD SDR defaults the matrix to BT.709 in fast mode"
+    )]
+    #[test_case(
+        VideoFilterConfig {
+            color_conversion: ColorConversion::Accurate,
+            source_format: SourceFormat {
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        "setparams=colorspace=bt709,zscale=f=bicubic,format=gbrp,format=pix_fmts=rgb24";
+        "untagged HD SDR defaults the matrix to BT.709 in accurate mode"
     )]
     #[test_case(
         VideoFilterConfig {
@@ -10404,6 +10464,137 @@ mod tests {
         assert!(
             max_diff < 1e-6,
             "untagged differs from bt2020 by {max_diff}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_hd_dimensions() {
+        for (w, h) in [
+            (1920, 1080),
+            (1080, 1920),
+            (1280, 720),
+            (720, 1280),
+            (1024, 1024),
+            (720, 720),
+            (3840, 2160),
+        ] {
+            assert!(is_hd_dimensions(w, h), "{w}x{h} should be HD (BT.709)");
+        }
+        for (w, h) in [
+            (64, 48),
+            (320, 240),
+            (640, 480),
+            (720, 480),
+            (480, 720),
+            (720, 576),
+            (576, 720),
+            (854, 480),
+            (1024, 576),
+        ] {
+            assert!(!is_hd_dimensions(w, h), "{w}x{h} should be SD (BT.601)");
+        }
+    }
+
+    /// An untagged HD (>=720p) SDR stream encoded with BT.709 must decode
+    /// identically to the BT.709-tagged stream across fast (direct + filter
+    /// graph) and accurate modes, while an untagged SD stream keeps BT.601.
+    #[test_case(Some(ColorConversion::Fast); "fast")]
+    #[test_case(Some(ColorConversion::Accurate); "accurate")]
+    fn test_untagged_hd_sdr_defaults_to_bt709(
+        color_conversion: Option<ColorConversion>,
+    ) -> anyhow::Result<()> {
+        init_logger();
+        let make_green = |w: usize,
+                          h: usize,
+                          matrix: &str,
+                          tag: bool|
+         -> anyhow::Result<tempfile::NamedTempFile> {
+            let file = tempfile::Builder::new().suffix(".mp4").tempfile()?;
+            let lavfi = format!(
+                "color=c=#00ff00:s={w}x{h}:r=24:d=0.25,format=rgb24,scale=in_range=full:out_range=tv:out_color_matrix={matrix},format=yuv420p"
+            );
+            let mut args = vec![
+                "-y".to_string(),
+                "-v".to_string(),
+                "error".to_string(),
+                "-f".to_string(),
+                "lavfi".to_string(),
+                "-i".to_string(),
+                lavfi,
+            ];
+            if tag {
+                args.extend([
+                    "-vf".to_string(),
+                    format!("setparams=colorspace={matrix}:color_primaries={matrix}:color_trc={matrix}:range=tv"),
+                    "-color_primaries".to_string(),
+                    matrix.to_string(),
+                    "-color_trc".to_string(),
+                    matrix.to_string(),
+                    "-colorspace".to_string(),
+                    matrix.to_string(),
+                    "-color_range".to_string(),
+                    "tv".to_string(),
+                ]);
+            } else {
+                // Explicitly strip frame tags so FFmpeg 7.1 writes an untagged
+                // VUI (matching encoders that omit color metadata).
+                args.extend([
+                    "-vf".to_string(),
+                    "setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown:range=unknown".to_string(),
+                ]);
+            }
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-crf".to_string(),
+                "16".to_string(),
+                "-preset".to_string(),
+                "ultrafast".to_string(),
+                file.path().to_str().unwrap().to_string(),
+            ]);
+            let status = std::process::Command::new("ffmpeg").args(&args).status()?;
+            anyhow::ensure!(status.success(), "ffmpeg failed generating green fixture");
+            Ok(file)
+        };
+        let decode_mid = |path: &str| -> anyhow::Result<Vec<i64>> {
+            let (t, _) = decode_video_tensor(
+                MediaSource::Uri(path.to_string()),
+                VideoStreamRequest {
+                    color_conversion,
+                    ..Default::default()
+                },
+            )?;
+            let h = t.size()[1] / 2;
+            let w = t.size()[2] / 2;
+            Ok((0..3).map(|c| t.int64_value(&[0, h, w, c])).collect())
+        };
+
+        // Untagged 1280x720 BT.709 must match tagged 1280x720 BT.709 (pure green).
+        let hd_untagged = make_green(1280, 720, "bt709", false)?;
+        let hd_tagged = make_green(1280, 720, "bt709", true)?;
+        let got_hd = decode_mid(hd_untagged.path().to_str().unwrap())?;
+        let ref_hd = decode_mid(hd_tagged.path().to_str().unwrap())?;
+        assert_eq!(got_hd, ref_hd, "untagged HD must match tagged BT.709");
+        assert!(
+            got_hd[0] <= 3 && got_hd[1] >= 250 && got_hd[2] <= 3,
+            "got {got_hd:?}"
+        );
+        if color_conversion == Some(ColorConversion::Fast) {
+            let got_graph =
+                with_direct_path_disabled(|| decode_mid(hd_untagged.path().to_str().unwrap()))?;
+            assert_eq!(
+                got_hd, got_graph,
+                "direct and graph paths must agree on untagged HD"
+            );
+        }
+
+        // Untagged 320x240 SD BT.601 keeps BT.601.
+        let sd_untagged = make_green(320, 240, "bt601", false)?;
+        let got_sd = decode_mid(sd_untagged.path().to_str().unwrap())?;
+        assert!(
+            got_sd[0] <= 3 && got_sd[1] >= 250 && got_sd[2] <= 3,
+            "SD got {got_sd:?}"
         );
         Ok(())
     }
