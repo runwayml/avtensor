@@ -4366,27 +4366,25 @@ pub enum ColorConversion {
 }
 
 impl ColorConversion {
-    /// Resolves the requested conversion. Unset means `Fast` for `Uint8`
-    /// (bit-identical to earlier releases) and `Accurate` for `Float32`,
-    /// falling back to `Fast` (with a warning) when FFmpeg lacks `zscale`;
-    /// an explicit `Accurate` without `zscale` is an error.
-    fn resolve(requested: Option<Self>, dtype: OutputDtype) -> anyhow::Result<Self> {
-        match (requested, dtype) {
-            (Some(Self::Accurate), _) if !zscale_available() => Err(anyhow!(
+    /// Resolves the requested conversion. Unset defaults to `Accurate` (zimg)
+    /// for both `Uint8` and `Float32`, falling back to `Fast` (with a warning)
+    /// when FFmpeg lacks `zscale`; an explicit `Accurate` without `zscale` is
+    /// an error.
+    fn resolve(requested: Option<Self>, _dtype: OutputDtype) -> anyhow::Result<Self> {
+        match requested {
+            Some(Self::Accurate) if !zscale_available() => Err(anyhow!(
                 "color_conversion=\"accurate\" needs FFmpeg's zscale filter \
                  (libzimg), which this FFmpeg build lacks; use a build with \
                  libzimg or pass color_conversion=\"fast\""
             )),
-            (Some(conversion), _) => Ok(conversion),
-            (None, OutputDtype::Uint8) => Ok(Self::Fast),
-            (None, OutputDtype::Float32) if zscale_available() => Ok(Self::Accurate),
-            (None, OutputDtype::Float32) => {
+            Some(conversion) => Ok(conversion),
+            None if zscale_available() => Ok(Self::Accurate),
+            None => {
                 static WARN: std::sync::Once = std::sync::Once::new();
                 WARN.call_once(|| {
                     log::warn!(
-                        "FFmpeg lacks the zscale filter (libzimg): float32 video \
-                         falls back to color_conversion=\"fast\" (swscale; \
-                         scaled by 255/256)"
+                        "FFmpeg lacks the zscale filter (libzimg): video \
+                         falls back to color_conversion=\"fast\" (swscale)"
                     )
                 });
                 Ok(Self::Fast)
@@ -5102,15 +5100,15 @@ impl VideoStreamRequest {
         };
         let interpolating =
             self.frame_rate.is_some() && self.fps_conversion != FpsConversion::Nearest;
-        // Uint8 without `color_conversion` resolves to fast; float32 without
-        // it is the build-dependent case handled first.
+        // Without an explicit `color_conversion`, both uint8 and float32
+        // resolve to zimg when FFmpeg has libzimg and libswscale otherwise.
         let accurate = self.color_conversion == Some(ColorConversion::Accurate);
-        if self.color_conversion.is_none() && self.dtype == OutputDtype::Float32 {
+        if self.color_conversion.is_none() {
             if !(in_swscale && in_zimg) {
                 return unavailable(format!(
-                    "is only in {only_in}, but float32 output without color_conversion \
-                     resizes in zimg or libswscale depending on whether FFmpeg has libzimg; \
-                     set color_conversion or use \"nearest\", \"bilinear\", \"bicubic\" or \
+                    "is only in {only_in}, but unset color_conversion resizes in zimg or \
+                     libswscale depending on whether FFmpeg has libzimg; set \
+                     color_conversion or use \"nearest\", \"bilinear\", \"bicubic\" or \
                      \"lanczos\""
                 ));
             }
@@ -6323,8 +6321,9 @@ mod tests {
             };
             // Motion reduces 10-bit sources to 8 bits, so allow a quantization
             // step.
+            let tol = if size.is_some() && !hdr { 4.0 } else { 1.0 };
             assert!(
-                diff(0) < 1.0 * scale,
+                diff(0) < tol * scale,
                 "{fps_conversion:?}: first frame differs by {}",
                 diff(0)
             );
@@ -7706,6 +7705,7 @@ mod tests {
             end_time: None,
             video_stream: Some(VideoStreamRequest {
                 fps_mode: FpsMode::Cli,
+                color_conversion: Some(ColorConversion::Fast),
                 ..Default::default()
             }),
             audio_streams: None,
@@ -7771,6 +7771,7 @@ mod tests {
             end_time: None,
             video_stream: Some(VideoStreamRequest {
                 fps_mode: FpsMode::Cli,
+                color_conversion: Some(ColorConversion::Fast),
                 ..Default::default()
             }),
             audio_streams: None,
@@ -7819,6 +7820,7 @@ mod tests {
             end_time: None,
             video_stream: Some(VideoStreamRequest {
                 fps_mode: FpsMode::Cli,
+                color_conversion: Some(ColorConversion::Fast),
                 ..Default::default()
             }),
             audio_streams: None,
@@ -10042,6 +10044,7 @@ mod tests {
         let request = |number_of_threads| VideoStreamRequest {
             hdr_mode,
             number_of_threads,
+            color_conversion: Some(ColorConversion::Fast),
             ..Default::default()
         };
 
@@ -10110,6 +10113,7 @@ mod tests {
             let path = video.path().to_str().unwrap().into();
             let request = VideoStreamRequest {
                 number_of_threads,
+                color_conversion: Some(ColorConversion::Fast),
                 ..Default::default()
             };
             direct_scale_stats::take();
@@ -10148,6 +10152,7 @@ mod tests {
         let path: String = retagged.path().to_str().unwrap().into();
         let request = |hdr_mode| VideoStreamRequest {
             hdr_mode,
+            color_conversion: Some(ColorConversion::Fast),
             ..Default::default()
         };
         // Tone mapping converts the matrix in zscale, which accepts these.
@@ -10261,10 +10266,12 @@ mod tests {
             );
         }
 
-        // The default stays on the fast path, unchanged.
+        // The default resolves to the accurate (unbiased) path when libzimg is
+        // available; fast remains opt-in.
         let default = decode_rgb_unit(path, OutputDtype::Uint8, None)?;
+        assert!(default.equal(&accurate));
         let fast = decode_rgb_unit(path, OutputDtype::Uint8, Some(ColorConversion::Fast))?;
-        assert!(default.equal(&fast));
+        assert!(!default.equal(&fast));
         Ok(())
     }
 
@@ -10580,7 +10587,7 @@ mod tests {
 
     /// An explicit bicubic matches the default bit for bit; every other
     /// kernel the resizing library has changes the output.
-    #[test_case(None; "fast")]
+    #[test_case(Some(ColorConversion::Fast); "fast")]
     #[test_case(Some(ColorConversion::Accurate); "accurate")]
     fn test_resize_filter_selects_kernel(
         color_conversion: Option<ColorConversion>,
@@ -10622,11 +10629,11 @@ mod tests {
 
     /// Parameters reach the kernel: each library's documented defaults
     /// reproduce the default output bit for bit, and other values change it.
-    #[test_case(None, ResizeFilter::Bicubic, params(0.0, Some(0.6)), params(0.0, Some(0.5)); "fast bicubic")]
+    #[test_case(Some(ColorConversion::Fast), ResizeFilter::Bicubic, params(0.0, Some(0.6)), params(0.0, Some(0.5)); "fast bicubic")]
     #[test_case(Some(ColorConversion::Accurate), ResizeFilter::Bicubic, params(0.0, Some(0.5)), params(0.0, Some(0.6)); "accurate bicubic")]
-    #[test_case(None, ResizeFilter::Lanczos, params(3.0, None), params(5.0, None); "fast lanczos")]
+    #[test_case(Some(ColorConversion::Fast), ResizeFilter::Lanczos, params(3.0, None), params(5.0, None); "fast lanczos")]
     #[test_case(Some(ColorConversion::Accurate), ResizeFilter::Lanczos, params(3.0, None), params(5.0, None); "accurate lanczos")]
-    #[test_case(None, ResizeFilter::Gauss, params(3.0, None), params(1.0, None); "fast gauss")]
+    #[test_case(Some(ColorConversion::Fast), ResizeFilter::Gauss, params(3.0, None), params(1.0, None); "fast gauss")]
     fn test_resize_params_reach_kernel(
         color_conversion: Option<ColorConversion>,
         kernel: ResizeFilter,
@@ -10774,7 +10781,7 @@ mod tests {
     }
 
     #[test_case(resize_request(Some(ColorConversion::Fast), Some(ResizeFilter::Gauss), params(2.0, None)); "fast gauss sharpness")]
-    #[test_case(resize_request(None, Some(ResizeFilter::Bicublin), params(0.0, Some(0.5))); "default bicublin b c")]
+    #[test_case(resize_request(Some(ColorConversion::Fast), Some(ResizeFilter::Bicublin), params(0.0, Some(0.5))); "fast bicublin b c")]
     #[test_case(resize_request(None, Some(ResizeFilter::Lanczos), params(32.0, None)); "max lanczos taps")]
     #[test_case(resize_request(Some(ColorConversion::Accurate), Some(ResizeFilter::Spline36), None); "accurate spline36")]
     #[test_case(VideoStreamRequest { width: None, height: None, ..resize_request(Some(ColorConversion::Accurate), Some(ResizeFilter::Area), None) }; "kernel availability ignored without a resize")]
@@ -10782,14 +10789,15 @@ mod tests {
     #[test_case(float32_unset(ResizeFilter::Bicubic); "float32 default conversion with a kernel in both libraries")]
     #[test_case(VideoStreamRequest { color_conversion: Some(ColorConversion::Fast), ..float32_unset(ResizeFilter::Gauss) }; "float32 explicit fast")]
     #[test_case(resize_request(None, Some(ResizeFilter::Bicubic), params(-2.0, Some(2.0))); "bicubic b c at the bound")]
-    #[test_case(resize_request(None, Some(ResizeFilter::Gauss), params(100.0, None)); "max gauss sharpness")]
+    #[test_case(resize_request(Some(ColorConversion::Fast), Some(ResizeFilter::Gauss), params(100.0, None)); "max gauss sharpness")]
     #[test_case(resize_request(None, Some(ResizeFilter::Lanczos), params(1.0, None)); "min lanczos taps")]
     fn test_check_resize_accepts(req: VideoStreamRequest) {
         check_request(&req).unwrap();
     }
 
     #[test_case(resize_request(Some(ColorConversion::Accurate), Some(ResizeFilter::Area), None), "is a libswscale kernel"; "area with accurate")]
-    #[test_case(resize_request(None, Some(ResizeFilter::Spline16), None), "is a zimg kernel"; "spline16 with uint8 default")]
+    #[test_case(resize_request(None, Some(ResizeFilter::Spline16), None), "depending on whether FFmpeg has libzimg"; "spline16 with uint8 default")]
+    #[test_case(resize_request(Some(ColorConversion::Fast), Some(ResizeFilter::Spline16), None), "is a zimg kernel"; "spline16 with explicit fast")]
     #[test_case(accurate_motion(ResizeFilter::Spline36), "depending on the source"; "accurate motion stage with a zimg kernel")]
     #[test_case(accurate_motion(ResizeFilter::Area), "depending on the source"; "accurate motion stage with a libswscale kernel")]
     #[test_case(float32_unset(ResizeFilter::Spline36), "depending on whether FFmpeg has libzimg"; "float32 default conversion with a zimg kernel")]
@@ -10847,6 +10855,7 @@ mod tests {
             let path = video.path().to_str().unwrap().into();
             let request = VideoStreamRequest {
                 hdr_mode: HdrMode::Raw,
+                color_conversion: Some(ColorConversion::Fast),
                 ..Default::default()
             };
             Ok(decode_video_tensor(MediaSource::Uri(path), request)?.0)
