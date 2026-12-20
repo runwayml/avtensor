@@ -4783,10 +4783,10 @@ pub struct VideoFilterConfig {
     rotate: Vec<String>,
 }
 
-/// Standard HD threshold: streams >= 720p (landscape, portrait, or square
-/// >= 720x720) without a YUV matrix tag default to BT.709, matching browsers,
-/// QuickTime, and NLEs. SD streams (<720p, including 720x480/720x576 and their
-/// portrait rotations) keep BT.601.
+/// Standard HD threshold: streams at least 720p (landscape, portrait, or
+/// square 720x720+) without a YUV matrix tag default to BT.709, matching
+/// browsers, QuickTime, and NLEs. SD streams (<720p, including 720x480 /
+/// 720x576 and their portrait rotations) keep BT.601.
 fn is_hd_dimensions(width: usize, height: usize) -> bool {
     width.max(height) >= 1280 || width.min(height) >= 720
 }
