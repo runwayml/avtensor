@@ -35,7 +35,7 @@ rsmpeg = { version = "0.17.0", features = ["ffmpeg7_1"] }
 # once upstream releases 2.14 support.
 tch = { git = "https://github.com/RikHeijdens/tch-rs", rev = "b75d71aa421ab38983184bd71cd1708dac669fc8", features = ["python-extension"] }
 # Same version as tch; only used for the opaque `C_tensor` handle in src/alloc.rs.
-torch-sys = { git = "https://github.com/RikHeijdens/tch-rs", rev = "b75d71aa421ab38983184bd71cd1708dac669fc8" }
+torch-sys = { git = "https://github.com/RikHeijdens/tch-rs", rev = "4227b89b72059b0651ff83a38637693574e0a2d6" }
 tempfile = "3.20.0"
 thiserror = "2.0.15"
 libloading = "0.8"
