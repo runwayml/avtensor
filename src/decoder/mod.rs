@@ -2791,6 +2791,9 @@ fn decode_packet(
             pipeline
                 .observe_packet(unsafe { std::slice::from_raw_parts(pkt.data, pkt.size as usize) });
         }
+        if !has_finished_decoding(stream_type, frame_data, frame_data_ptr) {
+            pipeline.observe_timing(pkt.pts, pkt.duration);
+        }
     }
     if let DirectPath::GpuPipeline(pipeline) = &mut *direct_path {
         if pipeline.decodes_directly() {
