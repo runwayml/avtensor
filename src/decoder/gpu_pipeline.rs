@@ -29,6 +29,7 @@
 //! output is synchronised before it is returned, and dropping the pipeline
 //! (also on errors) waits for its queued work.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use anyhow::{bail, Context};
@@ -364,6 +365,11 @@ pub(crate) struct GpuPipeline {
     /// Direct NVDEC decoding (see [`nvdec`]), when the stream allows it;
     /// otherwise frames come from FFmpeg's `*_cuvid` decoders.
     nvdec: Option<nvdec::Session>,
+    /// Packet durations by pts, for the frames of FFmpeg's `*_cuvid`
+    /// decoders, which leave `AVFrame.duration` at 0. The end of the stream
+    /// is the last frame's pts plus its duration, so without them `fps`
+    /// selection gives the last frame no slot.
+    cuvid_durations: BTreeMap<i64, i64>,
     /// The caller's current stream, captured as each call switches to the
     /// side stream.
     caller_stream: i64,
@@ -433,6 +439,7 @@ impl GpuPipeline {
             codec_bits,
             metadata: None,
             nvdec: None,
+            cuvid_durations: BTreeMap::new(),
             caller_stream: 0,
             ordered_output: 0,
         })
@@ -547,6 +554,17 @@ impl GpuPipeline {
         self.metadata = Some(reader);
     }
 
+    /// Records a packet's duration by its pts for `fps` selection on the
+    /// `*_cuvid` path (the direct NVDEC session times its own pictures).
+    /// Callers stop once the output is full: frames are then no longer
+    /// pushed, and `push` is what spends the entries.
+    pub(crate) fn observe_timing(&mut self, pts: i64, duration: i64) {
+        if self.nvdec.is_none() && self.fps.is_some() && pts != ffi::AV_NOPTS_VALUE && duration > 0
+        {
+            self.cuvid_durations.insert(pts, duration);
+        }
+    }
+
     /// Reads HDR metadata from a packet about to be decoded.
     pub(crate) fn observe_packet(&mut self, data: &[u8]) {
         if let Some(reader) = self.metadata.as_mut() {
@@ -583,10 +601,19 @@ impl GpuPipeline {
         if frame.pts == ffi::AV_NOPTS_VALUE {
             super::gpu_unsupported!("the GPU pipeline needs frame timestamps");
         }
+        // Frames come out in display order, so earlier entries are spent
+        // (pictures the decoder dropped included).
+        let recorded = self.cuvid_durations.remove(&frame.pts);
+        self.cuvid_durations = self.cuvid_durations.split_off(&frame.pts);
+        let duration = if frame.duration > 0 {
+            frame.duration
+        } else {
+            recorded.unwrap_or(0)
+        };
         self.push_surface(
             Surface::Av(frame.clone()),
             frame.pts,
-            frame.duration,
+            duration,
             frame_data,
             frame_data_ptr,
             frame_pts,

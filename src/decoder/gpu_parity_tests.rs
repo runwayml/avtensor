@@ -333,6 +333,13 @@ enum Req {
     /// 640x360 with the default kernel: FFmpeg's cuvid path with NVDEC's
     /// own scaler.
     NvdecScaler,
+    /// 24 fps (the fixtures' own rate): every frame fills a slot, the last
+    /// one through its duration, which the CPU's `fps` filter reads from
+    /// the packet.
+    Fps24,
+    /// `Fps24` on the cuvid path (NVDEC's scaler), whose frames carry no
+    /// duration.
+    NvdecScalerFps24,
 }
 
 fn request(req: Req, device: Option<i32>) -> VideoStreamRequest {
@@ -354,6 +361,16 @@ fn request(req: Req, device: Option<i32>) -> VideoStreamRequest {
             ..base
         },
         Req::NvdecScaler => VideoStreamRequest {
+            width: Some(640),
+            height: Some(360),
+            ..base
+        },
+        Req::Fps24 => VideoStreamRequest {
+            frame_rate: Some(24.0),
+            ..base
+        },
+        Req::NvdecScalerFps24 => VideoStreamRequest {
+            frame_rate: Some(24.0),
             width: Some(640),
             height: Some(360),
             ..base
@@ -453,6 +470,8 @@ fn compare(
 #[test_case("full709.mp4", Req::Fps8, 34.0; "full range 709")]
 #[test_case("lim601.mp4", Req::Fps8, 34.0; "limited range 601")]
 #[test_case("base.mp4", Req::NvdecScaler, 29.0; "nvdec scaler")]
+#[test_case("base.mp4", Req::Fps24, 34.0; "h264 fps24 last frame")]
+#[test_case("base.mp4", Req::NvdecScalerFps24, 29.0; "nvdec scaler fps24 last frame")]
 #[ignore = "requires an NVIDIA GPU with NVDEC"]
 fn gpu_parity(name: &str, req: Req, min_psnr: f64) -> anyhow::Result<()> {
     let psnr = compare(name, req, None, false)?.context("unsupported")?;
@@ -482,14 +501,24 @@ fn gpu_parity_damaged_vp9() -> anyhow::Result<()> {
 
 /// Windows whose output fills before the end of the stream: the direct
 /// session still ends the stream and checks pictures against packets.
-#[test_case("altref2pass.webm", Req::Plain, (1.0, 2.0); "vp9 alt-ref window")]
-#[test_case("altref2pass.webm", Req::Fps8, (0.5, 1.5); "vp9 alt-ref window fps8")]
-#[test_case("vp9.webm", Req::Plain, (0.0, 1.0); "vp9 window from start")]
-#[test_case("base.mp4", Req::Plain, (1.0, 2.0); "h264 window")]
+#[test_case("altref2pass.webm", Req::Plain, (1.0, 2.0), 34.0; "vp9 alt-ref window")]
+#[test_case("altref2pass.webm", Req::Fps8, (0.5, 1.5), 34.0; "vp9 alt-ref window fps8")]
+#[test_case("vp9.webm", Req::Plain, (0.0, 1.0), 34.0; "vp9 window from start")]
+#[test_case("base.mp4", Req::Plain, (1.0, 2.0), 34.0; "h264 window")]
+#[test_case("base.mp4", Req::NvdecScalerFps24, (1.0, 2.0), 29.0; "cuvid fps24 window")]
+#[test_case("base.mp4", Req::NvdecScalerFps24, (3.0, 4.5), 29.0; "cuvid fps24 window past the end")]
+#[test_case("base.mp4", Req::Plain, (0.03, 0.99), 34.0; "h264 off-grid window")]
+#[test_case("base.mp4", Req::Fps8, (0.03, 0.99), 34.0; "h264 off-grid window fps8")]
+#[test_case("base.mp4", Req::NvdecScalerFps24, (0.03, 0.99), 29.0; "cuvid fps24 off-grid window")]
 #[ignore = "requires an NVIDIA GPU with NVDEC"]
-fn gpu_parity_window(name: &str, req: Req, window: (f64, f64)) -> anyhow::Result<()> {
+fn gpu_parity_window(
+    name: &str,
+    req: Req,
+    window: (f64, f64),
+    min_psnr: f64,
+) -> anyhow::Result<()> {
     let psnr = compare(name, req, Some(window), false)?.context("unsupported")?;
-    assert!(psnr >= 34.0, "{name}: PSNR {psnr:.1}");
+    assert!(psnr >= min_psnr, "{name}: PSNR {psnr:.1} < {min_psnr}");
     Ok(())
 }
 
