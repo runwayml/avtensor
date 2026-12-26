@@ -9,6 +9,7 @@ use std::{
     ffi::CStr,
     fs::File,
     io::{Read, Seek, SeekFrom},
+    ops::Range,
     sync::{Arc, Mutex, Weak},
 };
 use tokio::task::JoinHandle;
@@ -572,18 +573,14 @@ async fn cloud_asset_reader(
 
                 // Copy data into the buffer
                 buffer.data[current_position..new_position].copy_from_slice(&data);
-                buffer.indicators[current_position..new_position].fill(true);
+                buffer.ready.insert(current_position..new_position);
 
                 // Update the write position
                 current_position = new_position;
 
                 // Check whether we should continue to consume the stream.
-                let next_position = buffer
-                    .indicators
-                    .len()
-                    .saturating_sub(1)
-                    .min(new_position + 1);
-                if buffer.indicators[next_position] {
+                let next_position = buffer.data.len().saturating_sub(1).min(new_position + 1);
+                if buffer.ready.contiguous_end(next_position) > next_position {
                     // If the next position is marked as read, we should be able to stop this task
                     // because we've fetched the next segment of data already.
                     log::debug!(
@@ -696,10 +693,10 @@ pub fn cloud_storage_avio_reader(
             // Zero-initialized: on modern allocators this maps zero-pages lazily
             // (calloc), so it is effectively free for large buffers while keeping
             // the buffer sound — bytes are always initialized before FFmpeg reads
-            // them, even if the `indicators` readiness tracking has a gap.
+            // them, even if the readiness tracking has a gap.
             data: vec![0u8; obj_size], // TODO (rikheijdens): Come up with something smarter for massive files to avoid huge allocations here.
             // Keep track of which parts of the file have been read.
-            indicators: vec![false; obj_size],
+            ready: ReadyRanges::default(),
             // The current read position (as seeked to by FFmpeg).
             read_position: 0,
         },
@@ -774,10 +771,10 @@ pub fn cloud_storage_avio_reader(
                             }
                             let read_len = right - pos;
 
-                            // Verify that we have the required data ready in our local buffer.
-                            let data_ready = buffer.indicators[pos..right].iter().all(|b| *b);
-
-                            if data_ready {
+                            // The ready prefix ends at the first hole, which is
+                            // where a stalled reader must resume, even mid-read.
+                            let first_missing = buffer.ready.contiguous_end(pos);
+                            if first_missing >= right {
                                 // Data has been fetched and is ready to be handed to FFmpeg
                                 buf[0..read_len].copy_from_slice(&buffer.data[pos..right]);
                                 buffer.read_position = right;
@@ -792,23 +789,6 @@ pub fn cloud_storage_avio_reader(
                                 );
                                 return Ok(read_len as i32);
                             }
-
-                            // The data isn't ready. Find the first byte of
-                            // the hole: FFmpeg's read position can lag the
-                            // fetched frontier (data before the hole may
-                            // already be marked), and both the liveness check
-                            // and any respawn must target the hole itself. A
-                            // reader started inside already-marked territory
-                            // would stop as soon as it sees marked bytes
-                            // ahead of it, without ever reaching the hole.
-                            // The unwrap_or is unreachable: data_ready was
-                            // false, so an unmarked byte exists at or after
-                            // pos.
-                            let first_missing = buffer.indicators[pos..right]
-                                .iter()
-                                .position(|b| !b)
-                                .map(|off| pos + off)
-                                .unwrap_or(pos);
 
                             // A reader claimed the hole if its range holds it;
                             // a live one is still fetching it, so keep
@@ -965,31 +945,15 @@ pub fn cloud_storage_avio_reader(
                         .data
                         .len()
                         .min(buffer.read_position + ffmpeg_buffer_size);
-                    let data_ready = buffer.indicators[buffer.read_position..right]
-                        .iter()
-                        .all(|b| *b);
-
-                    if data_ready {
-                        // All good - we already have the next data segment buffered.
+                    if buffer.ready.contiguous_end(buffer.read_position) >= right {
                         return Ok(position as i64);
                     }
 
-                    // Figure out if we need to spawn a new task to fetch the next data segment,
-                    // or whether we wait for an already running loader to pull the data.
-                    // Only the `distance < data_segment_size` test below reads
-                    // this, so stop once we are already that far back: the
-                    // outcome cannot change, and under Prefetch::Lazy a seek
-                    // past the fetched frontier would otherwise walk the whole
-                    // gap.
+                    // Keep the original lookback window and the fallback to
+                    // its lower bound when no earlier byte is ready.
                     let floor = position.saturating_sub(data_segment_size);
-                    let mut closest_available_byte = floor;
-                    for i in (floor..position).rev() {
-                        if buffer.indicators[i] {
-                            closest_available_byte = i;
-                            break;
-                        }
-                    }
-
+                    let closest_available_byte = buffer.ready.last_before(position)
+                        .unwrap_or(floor).max(floor);
                     let distance = buffer.read_position - closest_available_byte;
                     if distance < data_segment_size {
                         // The distance between the first available byte is smaller than the data segment size.
@@ -1053,11 +1017,48 @@ pub fn cloud_storage_avio_reader(
     opened.context("Failed to create AVFormatContextInput")
 }
 
+/// Sorted, disjoint, non-adjacent byte ranges. A sequential download keeps
+/// just one range. A seek can create another until the readers meet.
+#[derive(Default)]
+struct ReadyRanges(Vec<Range<usize>>);
+
+impl ReadyRanges {
+    fn insert(&mut self, mut bytes: Range<usize>) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Merge touching ranges too, so a single lookup always gives the
+        // whole contiguous span, even across chunk and reader boundaries.
+        let first = self.0.partition_point(|r| r.end < bytes.start);
+        let last = first + self.0[first..].partition_point(|r| r.start <= bytes.end);
+        if first == last {
+            self.0.insert(first, bytes);
+        } else {
+            bytes.start = bytes.start.min(self.0[first].start);
+            bytes.end = bytes.end.max(self.0[last - 1].end);
+            self.0[first] = bytes;
+            self.0.drain(first + 1..last);
+        }
+    }
+
+    /// Exclusive end of the ready span starting at pos, or pos for a hole.
+    fn contiguous_end(&self, pos: usize) -> usize {
+        let i = self.0.partition_point(|r| r.start <= pos);
+        self.0[..i].last().map_or(pos, |r| r.end.max(pos))
+    }
+
+    /// Last ready byte strictly before pos, including when pos is in a hole.
+    fn last_before(&self, pos: usize) -> Option<usize> {
+        let i = self.0.partition_point(|r| r.start < pos);
+        self.0[..i].last().map(|r| r.end.min(pos) - 1)
+    }
+}
+
 struct CloudStorageBuffer {
     /// Storage buffer with a size that mirrors the object's size in cloud storage.
     data: Vec<u8>,
-    /// Indicates which parts of the file have been read from external storage.
-    indicators: Vec<bool>,
+    /// Bytes already received, independent of the ranges readers have requested.
+    ready: ReadyRanges,
     /// Current read position.
     read_position: usize,
 }
@@ -1431,6 +1432,55 @@ mod tests {
     use std::ffi::CString;
 
     use super::*;
+
+    #[test]
+    fn ready_ranges_keep_a_single_byte_hole_until_filled() {
+        let mut ready = ReadyRanges::default();
+        ready.insert(6..10);
+        ready.insert(0..5);
+        ready.insert(5..5);
+        assert_eq!(ready.contiguous_end(2), 5);
+        assert_eq!(ready.contiguous_end(5), 5);
+        assert_eq!(ready.last_before(6), Some(4));
+        ready.insert(5..6);
+        assert_eq!(ready.contiguous_end(2), 10);
+        assert_eq!(ready.last_before(6), Some(5));
+        assert_eq!(ready.0.len(), 1);
+    }
+
+    #[test]
+    fn ready_ranges_match_per_byte_tracking() {
+        // Compare every read and seek position after out-of-order writes,
+        // duplicate chunks, partial overlaps and a bridge across three ranges.
+        let mut flags = [false; 32];
+        let mut ready = ReadyRanges::default();
+        for bytes in [
+            0..0,
+            20..24,
+            4..8,
+            4..8,
+            5..6,
+            12..16,
+            2..5,
+            7..22,
+            24..32,
+            0..2,
+        ] {
+            flags[bytes.clone()].fill(true);
+            ready.insert(bytes);
+            for pos in 0..=flags.len() {
+                let end = (pos..flags.len())
+                    .find(|&i| !flags[i])
+                    .unwrap_or(flags.len());
+                assert_eq!(ready.contiguous_end(pos), end);
+                assert_eq!(
+                    ready.last_before(pos),
+                    flags[..pos].iter().rposition(|&b| b)
+                );
+            }
+        }
+        assert_eq!(ready.0.len(), 1);
+    }
 
     /// Ranged reads after the first are pinned to the version it saw, so an
     /// object overwritten between them fails the read instead of mixing
