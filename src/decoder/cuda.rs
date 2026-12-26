@@ -3,7 +3,7 @@
 //! loaded at decode time with `dlopen`, so the crate carries no CUDA
 //! link-time dependency and CPU-only deployments are unaffected.
 
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use libloading::os::unix::{Library, RTLD_LAZY, RTLD_LOCAL};
 
 /// Opens the first loadable name of a versioned shared library.
@@ -26,6 +26,29 @@ type CuDevicePrimaryCtxRetain =
 type CuCtxSetCurrent = unsafe extern "C" fn(ctx: *mut std::ffi::c_void) -> i32;
 type CuCtxGetCurrent = unsafe extern "C" fn(ctx: *mut *mut std::ffi::c_void) -> i32;
 
+type CuMemcpy2DAsync = unsafe extern "C" fn(*const Memcpy2D, *mut std::ffi::c_void) -> i32;
+
+// CUDA_MEMCPY2D_v2 from cuda.h. Source and destination have the same layout.
+#[repr(C)]
+#[derive(Default)]
+struct CopyEndpoint {
+    x_in_bytes: usize,
+    y: usize,
+    memory_type: u32,
+    host: *mut std::ffi::c_void,
+    device: u64,
+    array: *mut std::ffi::c_void,
+    pitch: usize,
+}
+
+#[repr(C)]
+struct Memcpy2D {
+    src: CopyEndpoint,
+    dst: CopyEndpoint,
+    width_in_bytes: usize,
+    height: usize,
+}
+
 /// The CUDA driver entry points the decoder needs to share torch's context.
 struct Driver {
     _lib: Library,
@@ -33,6 +56,7 @@ struct Driver {
     retain: CuDevicePrimaryCtxRetain,
     set_current: CuCtxSetCurrent,
     get_current: CuCtxGetCurrent,
+    copy_2d: CuMemcpy2DAsync,
     /// Primary context per ordinal, retained once for the process.
     primary: std::sync::Mutex<std::collections::HashMap<i32, usize>>,
 }
@@ -50,6 +74,7 @@ fn driver() -> Result<&'static Driver, anyhow::Error> {
                         *lib.get::<CuDevicePrimaryCtxRetain>(b"cuDevicePrimaryCtxRetain\0")?;
                     let set_current = *lib.get::<CuCtxSetCurrent>(b"cuCtxSetCurrent\0")?;
                     let get_current = *lib.get::<CuCtxGetCurrent>(b"cuCtxGetCurrent\0")?;
+                    let copy_2d = *lib.get::<CuMemcpy2DAsync>(b"cuMemcpy2DAsync_v2\0")?;
                     let rc = init(0);
                     if rc != 0 {
                         return Err(anyhow!("cuInit failed: CUresult {rc}"));
@@ -60,6 +85,7 @@ fn driver() -> Result<&'static Driver, anyhow::Error> {
                         retain,
                         set_current,
                         get_current,
+                        copy_2d,
                         primary: Default::default(),
                     })
                 }
@@ -68,6 +94,49 @@ fn driver() -> Result<&'static Driver, anyhow::Error> {
         })
         .as_ref()
         .map_err(|e| anyhow!("loading the CUDA driver: {e}"))
+}
+
+/// Packs pitched device rows into a contiguous device allocation.
+///
+/// # Safety
+/// The caller must keep the source and destination valid for the indicated
+/// extents on the current device until the copy on `stream` completes.
+pub(super) unsafe fn pack_rows(
+    src: u64,
+    pitch: usize,
+    dst: *mut std::ffi::c_void,
+    width: usize,
+    rows: usize,
+    stream: *mut std::ffi::c_void,
+) -> Result<(), anyhow::Error> {
+    ensure!(
+        src != 0 && rows > 0 && width > 0 && width <= pitch,
+        "cuvidMapVideoFrame returned an unusable surface (pitch {pitch} for {width}-byte rows)"
+    );
+    ensure!(
+        pitch
+            .checked_mul(rows)
+            .and_then(|n| src.checked_add(n as u64))
+            .is_some(),
+        "NVDEC surface offset overflows"
+    );
+    let endpoint = |device, pitch| CopyEndpoint {
+        memory_type: 2, // CU_MEMORYTYPE_DEVICE
+        device,
+        pitch,
+        ..Default::default()
+    };
+    let copy = Memcpy2D {
+        src: endpoint(src, pitch),
+        dst: endpoint(dst as u64, width),
+        width_in_bytes: width,
+        height: rows,
+    };
+    // SAFETY: the driver consumes the descriptor during this call. The
+    // device allocations outlive the queued copy per the caller's contract.
+    let rc = unsafe { (driver()?.copy_2d)(&copy, stream) };
+    ensure!(rc == 0, "cuMemcpy2DAsync failed: CUresult {rc}");
+    Ok(())
 }
 
 /// Makes `device`'s primary context (the one torch and the CUDA runtime use)

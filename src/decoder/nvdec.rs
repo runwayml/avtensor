@@ -691,6 +691,9 @@ pub(crate) struct Session {
     /// This thread's side stream: torch id and CUDA handle.
     stream_id: i64,
     stream: *mut c_void,
+    /// One retired compact picture. Live pictures (including an FPS hold
+    /// or multiple pictures displayed by one packet) own separate storage.
+    spare: Option<Tensor>,
     bits: i64,
     ended: bool,
     /// Whether a decode call failed: the decoder is then destroyed, not
@@ -787,6 +790,7 @@ impl Session {
             .then(VecDeque::new),
             stream_id,
             stream,
+            spare: None,
             bits: i64::from(bits.max(8)),
             ended: false,
             failed: false,
@@ -985,6 +989,11 @@ impl Session {
         check(rc, "cuvidParseVideoData")
     }
 
+    /// All reads of this picture have been queued on the same side stream.
+    pub(super) fn recycle(&mut self, picture: Picture) {
+        self.spare = Some(picture.nv12);
+    }
+
     /// Maps each displayed picture and copies it into a compact tensor.
     fn map_displayed(&mut self) -> Result<Vec<Picture>, anyhow::Error> {
         let displayed = std::mem::take(&mut self.state.displayed);
@@ -1024,6 +1033,13 @@ impl Session {
                 self.durations.remove(&stamped);
                 continue;
             }
+            // target_size makes the height even, so the interleaved UV
+            // rows immediately follow Y with the same pitch (also P016).
+            let rows = h * 3 / 2;
+            let nv12 = match self.spare.take() {
+                Some(buffer) if buffer.size() == [rows, wb] => buffer,
+                _ => Tensor::f_empty([rows, wb], (Kind::Uint8, device))?,
+            };
             // SAFETY: an all-zero CUVIDPROCPARAMS is valid; the fields set
             // below describe the picture.
             let mut proc: ProcParams = unsafe { std::mem::zeroed() };
@@ -1044,55 +1060,25 @@ impl Session {
                 },
                 "cuvidMapVideoFrame",
             )?;
-            let copied = (|| -> Result<Tensor, anyhow::Error> {
-                let nv12 = Tensor::f_empty([h * 3 / 2, wb], (Kind::Uint8, device))?;
-                let pitch = i64::from(pitch);
-                // The chroma plane starts after the luma rows, at the
-                // even-rounded surface height; checked, as `ptr` and `pitch`
-                // come from the driver.
-                anyhow::ensure!(
-                    ptr != 0 && h > 0 && wb > 0 && wb <= pitch,
-                    "cuvidMapVideoFrame returned an unusable surface \
-                     (pitch {pitch} for {wb}-byte rows)"
-                );
-                let uv_ptr = pitch
-                    .checked_mul((h + 1) & !1)
-                    .and_then(|offset| u64::try_from(offset).ok())
-                    .and_then(|offset| ptr.checked_add(offset))
-                    .ok_or_else(|| anyhow::anyhow!("NVDEC surface offset overflows"))?;
-                // SAFETY: the mapped surface holds `h` luma rows then, from
-                // `uv_ptr`, `h / 2` chroma rows, each `pitch` bytes of which
-                // the views read the first `wb <= pitch` (checked above); the
-                // views are read only by the copies queued here, on the
-                // stream the surface was mapped on, which is synchronised
-                // before the surface is unmapped.
-                unsafe {
-                    let y = Tensor::f_from_blob(
-                        ptr as *const u8,
-                        &[h, wb],
-                        &[pitch, 1],
-                        Kind::Uint8,
-                        device,
-                    )?;
-                    let uv = Tensor::f_from_blob(
-                        uv_ptr as *const u8,
-                        &[h / 2, wb],
-                        &[pitch, 1],
-                        Kind::Uint8,
-                        device,
-                    )?;
-                    nv12.f_narrow(0, 0, h)?.f_copy_(&y)?;
-                    nv12.f_narrow(0, h, h / 2)?.f_copy_(&uv)?;
-                }
-                Ok(nv12)
-            })();
-            // The surface returns to NVDEC on unmap: wait for the copies.
+            // SAFETY: NVDEC supplies the pitched rows and nv12 owns a
+            // contiguous rows-by-wb byte buffer. Even on error, wait on
+            // the mapping stream before unmapping or dropping the buffer.
+            let copied = unsafe {
+                super::cuda::pack_rows(
+                    ptr,
+                    pitch as usize,
+                    nv12.data_ptr(),
+                    wb as usize,
+                    rows as usize,
+                    self.stream,
+                )
+            };
             let synced = crate::alloc::synchronize_stream(decoder.device as i8, self.stream_id);
             let unmapped = check(
                 unsafe { (api.unmap_frame)(decoder.handle, ptr) },
                 "cuvidUnmapVideoFrame",
             );
-            let nv12 = copied?;
+            copied?;
             synced?;
             unmapped?;
             let (dw, dh) = self.state.display;
