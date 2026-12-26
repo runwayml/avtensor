@@ -475,7 +475,7 @@ All attributes default to `None`, meaning "keep the source value".
 | `index` | `int \| None` | select a specific video stream |
 | `width`, `height` | `int \| None` | rescale output frames (a lone `width` or `height` keeps the source's coded aspect ratio; sample aspect ratio is not applied) |
 | `fps` | `float \| None` | resample to this frame rate |
-| `number_of_threads` | `int \| None` | FFmpeg decoder threads (default: 1; `0` = auto). Also sizes the RGB conversion on the [direct conversion path](#direct-conversion-path); other decodes convert in the filter graph with its own pool of up to 16 threads |
+| `number_of_threads` | `int \| None` | FFmpeg decoder threads (default: 1; `0` = auto). Also sizes [direct RGB conversion](#direct-conversion-path) without resizing or frame-rate conversion. With either request, CPU conversion keeps the filter graph’s limit of 16 threads |
 | `hardware_acceleration` | `bool \| None` | decode on the GPU's NVDEC engine (see [GPU-accelerated decoding](#gpu-accelerated-decoding-nvdec)) |
 | `dimension_order` | `str \| None` | `"NCHW"` (default, `[T, C, H, W]`, a non-contiguous view) or `"NHWC"` (`[T, H, W, C]`, contiguous) |
 | `device` | `str \| None` | `"cuda"` / `"cuda:N"`: keep frames on the GPU, implies `hardware_acceleration` (see [GPU-accelerated decoding](#gpu-accelerated-decoding-nvdec)) |
@@ -616,9 +616,8 @@ these hold:
 
 - software decoding (no `hardware_acceleration` or `device`);
 - `uint8` (`rgb24`) output, with no `width`/`height` resize and no `fps`;
-- an output width that is a multiple of 32 (swscale's vectorized RGB24 writer
-  needs it on the tensor's tightly packed rows), so e.g. 1920 or 1280 wide
-  qualify and 720 or 854 do not;
+- an output width that is a multiple of 32 to support tightly packed rows
+  across input formats;
 - an SDR source, or an HDR source with `hdr_mode="raw"` whose YUV matrix is
   BT.709, BT.601, FCC, SMPTE 240M, BT.2020 NCL or CL, RGB, or untagged. These
   are the matrices the `scale` filter accepts, plus BT.2020 CL, which only this
@@ -626,7 +625,19 @@ these hold:
   `fps`, a width that isn't a multiple of 32, or
   `AVTENSOR_DISABLE_DIRECT_PATH`) fails.
 
-Everything else converts in the filter graph, whose thread pool is up to 16
+Software video can also write RGB directly into the tensor when you request
+`fps`, a resize, or both. With `fps`, FFmpeg selects frames before conversion,
+including at native size. With a resize alone, the scaler writes each decoded
+frame at its original timestamp without building a filter graph.
+
+These cases require 8-bit SDR YUV420P input without full-range tags or rotation,
+a supported matrix, fast RGB24 conversion, nearest-frame selection, the default
+resize kernel and an output width divisible by 2 on ARM64, 16 on x86-64 or
+32 on other architectures. These limits account for how swscale writes the
+last pixels of a tightly packed row. The scaler keeps the graph's thread
+limit and skips a temporary RGB frame and a copy per output frame.
+
+Other CPU conversions use the filter graph, whose thread pool is up to 16
 threads whatever `number_of_threads` is. `AVTENSOR_DISABLE_DIRECT_PATH=1` forces
 the filter graph for every stream.
 

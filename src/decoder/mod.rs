@@ -80,8 +80,7 @@ struct FilteringContext<'graph> {
     stream_index: usize,
     metadata: StreamMetadata,
     dec_ctx: AVCodecContext,
-    /// Filter graph endpoints; `None` when the direct swscale path is active
-    /// (the graph is not even built in that case).
+    /// Filter graph endpoints, absent when the stream bypasses filtering.
     buffersrc_ctx: Option<AVFilterContextMut<'graph>>,
     buffersink_ctx: Option<AVFilterContextMut<'graph>>,
     /// How decoded frames reach `frame_data`: through the filter graph, or
@@ -185,13 +184,11 @@ struct MotionStage<'graph> {
     output: FilterContext<'graph>,
 }
 
-/// Direct (graph-bypassing) processing mode for a stream. When a stream's
-/// only processing is something the decoder can do while writing into the
-/// output tensor, the filter graph — and its per-decode slice-threading
-/// worker pool — is not built at all.
+/// How each stream reaches its output buffer.
 enum DirectPath {
-    /// Frames go through the filter graph.
-    Disabled,
+    /// Run the filter graph. An optional scaler converts its selected YUV
+    /// frames directly into the final RGB rows.
+    FilterGraph(Option<DirectVideoScaler>),
     /// Video frames are converted/written by libswscale directly into the
     /// output tensor.
     VideoScale(DirectVideoScaler),
@@ -266,9 +263,8 @@ pub struct VideoStreamRequest {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub frame_rate: Option<f64>,
-    /// Number of threads to use for video decoding, and for the RGB
-    /// conversion when it takes the direct swscale path. Defaults to 1; 0
-    /// picks automatically.
+    /// Decoder threads (default 1, 0 for automatic). Also sizes direct RGB
+    /// conversion when neither resize nor frame-rate conversion is requested.
     pub number_of_threads: Option<usize>,
     /// Decode on GPU hardware (NVDEC via FFmpeg's `*_cuvid` decoders).
     ///
@@ -707,10 +703,9 @@ pub fn decode_media(
             )?;
             decoded_stream.decoded_frames.extend(frames);
         }
-        if !matches!(direct_path, DirectPath::Disabled) {
-            // The direct paths are stateless per frame; there is no graph to flush.
+        let DirectPath::FilterGraph(scaler) = direct_path else {
             continue;
-        }
+        };
 
         // Flush the filter graph.
         let frames = match filter_frame(
@@ -723,6 +718,7 @@ pub fn decode_media(
                 .as_mut()
                 .context("filter graph missing for graph-path stream")?,
             motion.as_mut(),
+            scaler.as_mut(),
             frame_data,
             frame_data_ptr,
             frame_pts,
@@ -3070,8 +3066,9 @@ fn receive_and_filter_frames(
         let row_before = *frame_data_ptr;
         let frames_before = frames.len();
 
-        // Direct paths: convert straight into the output tensor.
-        match direct_path {
+        // Direct paths convert immediately. A graph may defer the same
+        // conversion until after frame selection.
+        let scaler = match direct_path {
             DirectPath::VideoScale(scaler) => {
                 let time_base = decode_context.pkt_timebase;
                 if let Some(converted) = direct_convert_frame(
@@ -3124,8 +3121,8 @@ fn receive_and_filter_frames(
                     .context("Error in the GPU pipeline")?;
                 continue;
             }
-            DirectPath::Disabled => {}
-        }
+            DirectPath::FilterGraph(scaler) => scaler,
+        };
 
         // Send the frame to the filter source.
         let filtered_frames = match filter_frame(
@@ -3138,6 +3135,7 @@ fn receive_and_filter_frames(
                 .as_mut()
                 .context("filter graph missing for graph-path stream")?,
             motion.as_mut(),
+            scaler.as_mut(),
             frame_data,
             frame_data_ptr,
             frame_pts,
@@ -3337,6 +3335,7 @@ fn filter_frame(
     buffersrc_ctx: &mut AVFilterContextMut,
     buffersink_ctx: &mut AVFilterContextMut,
     motion: Option<&mut MotionStage>,
+    scaler: Option<&mut DirectVideoScaler>,
     frame_data: &mut tch::Tensor,
     frame_data_ptr: &mut usize,
     frame_pts: &mut Vec<f64>,
@@ -3348,6 +3347,7 @@ fn filter_frame(
         return drain_sink(
             stream_type,
             buffersink_ctx,
+            scaler,
             frame_data,
             frame_data_ptr,
             frame_pts,
@@ -3370,6 +3370,7 @@ fn filter_frame(
             filtered_frames.extend(drain_sink(
                 stream_type,
                 output_sink,
+                None,
                 frame_data,
                 frame_data_ptr,
                 frame_pts,
@@ -3391,6 +3392,7 @@ fn filter_frame(
         filtered_frames.extend(drain_sink(
             stream_type,
             output_sink,
+            None,
             frame_data,
             frame_data_ptr,
             frame_pts,
@@ -3429,6 +3431,7 @@ fn receive_filtered(
 fn drain_sink(
     stream_type: StreamType,
     buffersink_ctx: &mut AVFilterContextMut,
+    mut scaler: Option<&mut DirectVideoScaler>,
     frame_data: &mut tch::Tensor,
     frame_data_ptr: &mut usize,
     frame_pts: &mut Vec<f64>,
@@ -3438,6 +3441,23 @@ fn drain_sink(
     while let Some(mut filtered_frame) = receive_filtered(buffersink_ctx)? {
         filtered_frame.set_time_base(buffersink_ctx.get_time_base());
         filtered_frame.set_pict_type(ffi::AV_PICTURE_TYPE_NONE);
+
+        if let Some(scaler) = scaler.as_deref_mut() {
+            if let Some(frame) = direct_convert_frame(
+                scaler,
+                &filtered_frame,
+                frame_data,
+                frame_data_ptr,
+                frame_pts,
+                filtered_frame.time_base,
+                seek,
+            )
+            .map_err(FilterFrameError::Unexpected)?
+            {
+                filtered_frames.push(frame);
+            }
+            continue;
+        }
 
         if let Seek {
             start_time: Some(start_time),
@@ -3668,13 +3688,13 @@ impl Debug for Frame {
 }
 
 /// Converts (and optionally scales) decoded video frames straight into the
-/// output tensor with libswscale, bypassing the filter graph.
+/// output tensor with libswscale, before or after frame selection.
 ///
 /// The filter-graph path materializes its own RGB output `AVFrame`, which
 /// then has to be copied into the tensor — a full extra copy of every frame.
 /// libswscale can write directly into caller-provided memory, so this path
 /// is used whenever it produces output identical to the graph (see
-/// [`DirectVideoScaler::is_eligible`]).
+/// [`DirectVideoScaler::is_eligible`] and [`DirectVideoScaler::for_resize_or_fps`]).
 struct DirectVideoScaler {
     /// swscale context, rebuilt whenever the source frame parameters change.
     /// Null until the first frame.
@@ -3683,16 +3703,12 @@ struct DirectVideoScaler {
     src: (i32, i32, i32),
     dst_width: i32,
     dst_height: i32,
-    /// swscale slice threads, from the request's `number_of_threads` (see
-    /// [`direct_scaler_threads`]). The default of 1 converts on one thread,
-    /// like the single-threaded `sws_scale` this path used before, so loaders
-    /// running many decodes in parallel spend no extra CPU per decode;
-    /// `number_of_threads=0` opts into the pool for a faster single decode.
+    /// For resize or fps, match the scale filter's pool size. For plain conversions
+    /// use the requested decoder threads (see [`direct_scaler_threads`]).
     threads: i32,
     /// Fail on frames whose YUV matrix the `scale` filter rejects instead of
     /// converting them as BT.601 (see [`direct_scale_supports_colorspace`]).
-    /// Set for raw-mode HDR streams, which went through the graph (and failed
-    /// there on such matrices) before this path handled them.
+    /// Set for raw-mode HDR streams and when handling resize or fps.
     check_matrix: bool,
     /// Matrix for frames with none tagged. Untagged HDR is BT.2020 (NCL),
     /// the HDR standard, as the filter graph's `setparams` tags it (see
@@ -3782,16 +3798,8 @@ impl DirectVideoScaler {
     /// RGB24 output, the fast (swscale) color conversion, no resize, no
     /// frame-rate resampling, no HDR tone
     /// mapping (an HDR source with `HdrMode::Raw` is a plain conversion, as
-    /// long as the `scale` filter accepts its matrix), and a 32-multiple
-    /// output width (libswscale's vectorized RGB24 output requires this on
-    /// the tightly packed rows of the output tensor). Its output is
-    /// identical to the filter graph's.
-    ///
-    /// Resizes deliberately stay in the filter graph: the graph's `scale`
-    /// filter downscales with slice threading (and in subsampled YUV before
-    /// the RGB conversion), which measures faster than a single-threaded
-    /// one-pass `sws_scale`, and with a small output the extra frame copy
-    /// the graph costs is small anyway.
+    /// long as the `scale` filter accepts its matrix), and a width divisible
+    /// by 32 to cover the range of input formats handled here.
     fn is_eligible(
         config: &VideoFilterConfig,
         dst_width: i64,
@@ -3808,6 +3816,62 @@ impl DirectVideoScaler {
             && config.pixel_format == "rgb24"
             && dst_width % 32 == 0
             && direct_paths_enabled()
+    }
+
+    // The tensor has no row padding. For YUV420P -> RGB24 the AArch64
+    // writer handles pairs, while x86-64 can store a full 16-pixel block
+    // at the end of a row when the frame is already at the output size.
+    const YUV420P_WIDTH_MULTIPLE: i64 = if cfg!(target_arch = "aarch64") {
+        2
+    } else if cfg!(target_arch = "x86_64") {
+        16
+    } else {
+        32
+    };
+
+    /// Replace the graph's final scale or format conversion for plain
+    /// 8-bit SDR. Only frame-rate requests still need the fps filter.
+    fn for_resize_or_fps(
+        config: &VideoFilterConfig,
+        decoder: &AVCodecContext,
+        dst_width: i64,
+        dst_height: i64,
+    ) -> Option<Self> {
+        // A one-axis resize has already been resolved to both dimensions.
+        // Without a resize, never silently scale to a different output size.
+        let size = match (config.width, config.height) {
+            (Some(w), Some(h)) => (w as i64, h as i64),
+            (None, None) if config.frame_rate.is_some() => {
+                (i64::from(decoder.width), i64::from(decoder.height))
+            }
+            _ => return None,
+        };
+        if size != (dst_width, dst_height)
+            || config.fps_conversion != FpsConversion::Nearest
+            || !config.rotate.is_empty()
+            || config.resize_filter.is_some()
+            || config.resize_params.is_some()
+            || config.color_conversion != ColorConversion::Fast
+            || config.pixel_format != "rgb24"
+            || config.source_color.is_hdr()
+            || config.source_full_range
+            || decoder.pix_fmt != ffi::AV_PIX_FMT_YUV420P
+            // The scale filter rejects BT.2020 CL even though swscale
+            // accepts it. Preserve the original error for these requests.
+            || decoder.colorspace == ffi::AVCOL_SPC_BT2020_CL
+            || !direct_scale_supports_colorspace(decoder.colorspace)
+            || dst_width % Self::YUV420P_WIDTH_MULTIPLE != 0
+            || is_hw_decoder(decoder)
+            || !direct_paths_enabled()
+        {
+            return None;
+        }
+        let mut scaler = Self::new(config, dst_width as i32, dst_height as i32);
+        // Match the existing scale filter's pool even when the codec
+        // itself was asked to use a single thread.
+        scaler.threads = filter_graph_threads();
+        scaler.check_matrix = true;
+        Some(scaler)
     }
 
     /// Scales/converts `frame` into `dest`, a `[1, dst_height, dst_width, 3]`
@@ -3856,6 +3920,21 @@ impl DirectVideoScaler {
                     1 << 16,
                 );
             }
+        }
+
+        // A stream can change format after setup. Only YUV420P qualifies
+        // for tight rows at the additional widths.
+        if self.dst_width % 32 != 0 && frame.format != ffi::AV_PIX_FMT_YUV420P {
+            let mut padded = AVFrame::new();
+            padded.set_width(self.dst_width);
+            padded.set_height(self.dst_height);
+            padded.set_format(ffi::AV_PIX_FMT_RGB24);
+            padded.alloc_buffer()?;
+            let ret = unsafe { ffi::sws_scale_frame(ctx, padded.as_mut_ptr(), frame.as_ptr()) };
+            if ret < 0 {
+                bail!("sws_scale_frame failed: {ret}");
+            }
+            return conversion::convert_rgb24_frame_to_tensor(&padded, &mut dest.shallow_clone());
         }
 
         // sws_scale_frame runs the context's slice threads (sws_scale does
@@ -5221,19 +5300,15 @@ fn init_filters(
             mut dec_ctx,
             stream_index,
             metadata,
-            filter_config,
+            mut filter_config,
             stream_type,
             frame_data,
             cfr,
         } = stream_context;
 
-        let direct_path = match &filter_config {
-            // Software-decoded video streams whose only processing is format
-            // conversion skip the filter graph and convert straight into the
-            // output tensor. Hardware-decoded streams stay in the graph:
-            // their CPU work is conversion only, which the graph
-            // slice-threads at its usual cap, while the direct path follows
-            // `number_of_threads` (one thread by default).
+        let direct_path = match &mut filter_config {
+            // Software video can bypass the graph entirely or keep it
+            // for frame selection and write the selected frames directly.
             FilterConfig::Video(config) => {
                 let sizes = frame_data.size();
                 let (dst_height, dst_width) = (sizes[1], sizes[2]);
@@ -5283,8 +5358,22 @@ fn init_filters(
                         dst_width as i32,
                         dst_height as i32,
                     ))
+                } else if let Some(scaler) =
+                    DirectVideoScaler::for_resize_or_fps(config, &dec_ctx, dst_width, dst_height)
+                {
+                    if config.frame_rate.is_some() {
+                        // The graph now ends at fps. Keep its output in the
+                        // original pixel format, including when flushing EOF.
+                        config.width = None;
+                        config.height = None;
+                        config.pixel_format = "yuv420p".into();
+                        DirectPath::FilterGraph(Some(scaler))
+                    } else {
+                        // Native frame rate: convert decoded frames as they arrive.
+                        DirectPath::VideoScale(scaler)
+                    }
                 } else {
-                    DirectPath::Disabled
+                    DirectPath::FilterGraph(None)
                 }
             }
             // Audio streams with no resampling or loudness normalization
@@ -5298,7 +5387,7 @@ fn init_filters(
                     log::debug!("Using the direct audio path for stream {stream_index}");
                     DirectPath::AudioPassthrough
                 } else {
-                    DirectPath::Disabled
+                    DirectPath::FilterGraph(None)
                 }
             }
         };
@@ -5308,7 +5397,7 @@ fn init_filters(
         // is pure overhead for direct-path streams.
         let mut motion = None;
         let (buffersrc_ctx, buffersink_ctx) = match &filter_config {
-            _ if !matches!(direct_path, DirectPath::Disabled) => (None, None),
+            _ if !matches!(direct_path, DirectPath::FilterGraph(_)) => (None, None),
             FilterConfig::Video(config) if config.uses_motion_stage() => {
                 let working_format = motion_working_format(config, &dec_ctx);
                 let input_config =
@@ -9987,6 +10076,132 @@ mod tests {
                 "direct swscale output must be identical to the filter graph \
                  (number_of_threads={number_of_threads:?})"
             );
+        }
+        Ok(())
+    }
+
+    // Compare complete outputs (including the frame emitted at EOF), and
+    // verify that each request actually exercises the intended path.
+    #[test_case(Some(25.0), Some((320, 181)), None, "yuv420p", true; "downsample")]
+    #[test_case(Some(48.0), Some((352, 181)), None, "yuv420p", true; "repeat frames")]
+    #[test_case(Some(25.0), None, None, "yuv420p", true; "native size")]
+    #[test_case(Some(48.0), None, None, "yuv420p", true; "native size repeat frames")]
+    #[test_case(None, Some((320, 181)), None, "yuv420p", true; "native fps downscale")]
+    #[test_case(None, Some((960, 720)), None, "yuv420p", true; "native fps upscale")]
+    #[test_case(None, Some((321, 181)), None, "yuv420p", false; "native fps unaligned rows")]
+    #[test_case(Some(25.0), Some((321, 181)), None, "yuv420p", false; "unaligned rows")]
+    #[test_case(Some(25.0), Some((320, 181)), Some(ResizeFilter::Bilinear), "yuv420p", false; "custom filter")]
+    #[test_case(Some(25.0), None, None, "yuv420p10le", false; "native size high depth")]
+    #[test_case(Some(25.0), Some((320, 181)), None, "yuv420p10le", false; "high depth")]
+    fn test_direct_rgb_resize_or_fps(
+        fps: Option<f64>,
+        size: Option<(u32, u32)>,
+        resize_filter: Option<ResizeFilter>,
+        format: &str,
+        direct: bool,
+    ) -> anyhow::Result<()> {
+        check_direct_rgb(640, fps, size, resize_filter, format, direct)
+    }
+
+    #[test]
+    fn test_direct_rgb_widths() -> anyhow::Result<()> {
+        let arm = cfg!(target_arch = "aarch64");
+        let arm_or_x86 = arm || cfg!(target_arch = "x86_64");
+        // At native size x86-64 can write 24 bytes past a 968-pixel row.
+        for (width, direct) in [(854, arm), (968, arm), (976, arm_or_x86)] {
+            check_direct_rgb(width, Some(24.0), None, None, "yuv420p", direct)?;
+        }
+        check_direct_rgb(640, Some(24.0), Some((644, 362)), None, "yuv420p", arm)?;
+        check_direct_rgb(640, None, Some((336, 181)), None, "yuv420p", arm_or_x86)?;
+        // The general conversion path still requires a multiple of 32.
+        check_direct_rgb(976, None, None, None, "yuv420p", false)
+    }
+
+    fn check_direct_rgb(
+        source_width: usize,
+        fps: Option<f64>,
+        size: Option<(u32, u32)>,
+        resize_filter: Option<ResizeFilter>,
+        format: &str,
+        direct: bool,
+    ) -> anyhow::Result<()> {
+        let file = generate_test_video_file(&TestVideoParameters {
+            width: source_width,
+            pixel_format: Some(format.into()),
+            colorspace: Some("bt709".into()),
+            color_range: Some("tv".into()),
+            b_frames: Some(2),
+            duration: std::time::Duration::from_secs(1),
+            ..Default::default()
+        })?;
+        let decode = || {
+            decode_video_tensor(
+                MediaSource::Uri(file.path().to_str().unwrap().into()),
+                VideoStreamRequest {
+                    width: size.map(|(w, _)| w),
+                    height: size.map(|(_, h)| h),
+                    frame_rate: fps,
+                    resize_filter,
+                    ..Default::default()
+                },
+            )
+        };
+        let (expected, pts) = with_direct_path_disabled(decode)?;
+        let _guard = DIRECT_PATH_ENV.read().unwrap_or_else(|e| e.into_inner());
+        direct_scale_stats::take();
+        let (actual, actual_pts) = decode()?;
+        let stats = direct_scale_stats::take();
+        assert!(!pts.is_empty());
+        assert_eq!(actual_pts, pts);
+        assert!(actual.equal(&expected));
+        assert_eq!(stats.frames, if direct { pts.len() } else { 0 });
+        if direct {
+            assert_eq!(stats.threads, i64::from(filter_graph_threads()));
+        }
+        Ok(())
+    }
+
+    // Surround the tensor with guard bytes. A pixel comparison alone can
+    // miss a final vector store extending past the last row.
+    #[test]
+    fn test_direct_rgb_row_bounds_and_format_change() -> anyhow::Result<()> {
+        let width = match std::env::consts::ARCH {
+            "aarch64" => 854,
+            "x86_64" => 976,
+            _ => return Ok(()),
+        };
+        let height = 48;
+        let mut scaler = DirectVideoScaler::new(&VideoFilterConfig::default(), width, height);
+        let len = i64::from(width * height * 3);
+        for format in [ffi::AV_PIX_FMT_YUV420P, ffi::AV_PIX_FMT_YUV422P] {
+            let mut frame = AVFrame::new();
+            frame.set_width(width);
+            frame.set_height(height);
+            frame.set_format(format);
+            frame.alloc_buffer()?;
+            for plane in 0..3 {
+                let rows = if plane != 0 && format == ffi::AV_PIX_FMT_YUV420P {
+                    height / 2
+                } else {
+                    height
+                };
+                // Both formats have three byte planes allocated by FFmpeg.
+                let bytes = (rows * frame.linesize[plane]) as usize;
+                unsafe { frame.data[plane].write_bytes(128, bytes) };
+            }
+
+            let storage = tch::Tensor::full([len + 128], 42, (tch::Kind::Uint8, tch::Device::Cpu));
+            let dest = storage
+                .narrow(0, 64, len)
+                .view([1, i64::from(height), i64::from(width), 3]);
+            direct_scale_stats::take();
+            scaler.scale_into(&frame, &dest)?;
+            let direct = format == ffi::AV_PIX_FMT_YUV420P;
+            assert_eq!(direct_scale_stats::take().frames, usize::from(direct));
+            assert!(dest.ne(42).all().int64_value(&[]) != 0);
+            for start in [0, len + 64] {
+                assert!(storage.narrow(0, start, 64).eq(42).all().int64_value(&[]) != 0);
+            }
         }
         Ok(())
     }
