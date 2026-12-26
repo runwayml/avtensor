@@ -177,14 +177,13 @@ pub struct VideoStreamRequest {
     /// oriented and substantially alters both luminance and chroma.
     #[pyo3(get, set)]
     hdr_mode: Option<String>,
-    /// YUV->RGB conversion: "fast" (libswscale's default path) or
-    /// "accurate" (zimg: exact float output, round-to-nearest uint8).
-    /// Defaults to "fast" for uint8 (bit-identical to earlier releases) and
-    /// "accurate" for float32 ("fast" with a warning when FFmpeg lacks
-    /// zscale/libzimg). Not supported with device="cuda". swscale's fast
-    /// path biases uint8 output low by ~0.5-1.4 code values per channel on
-    /// 4:2:0 sources and scales float32 output by 255/256 (white decodes to
-    /// 0.99615).
+    /// YUV->RGB conversion: "accurate" (zimg: exact float output,
+    /// round-to-nearest uint8) or "fast" (libswscale's default path).
+    /// Defaults to "accurate" for both uint8 and float32 ("fast" with a
+    /// warning when FFmpeg lacks zscale/libzimg). Explicit "accurate" is not
+    /// supported with device="cuda". swscale's fast path biases uint8 output
+    /// low by ~0.5-1.5 code values per channel on 4:2:0 sources and scales
+    /// float32 output by 255/256 (white decodes to 0.99615).
     #[pyo3(get, set)]
     color_conversion: Option<String>,
     /// Resampling kernel for `width`/`height` resizes; unset is bicubic.
@@ -194,12 +193,12 @@ pub struct VideoStreamRequest {
     /// "lanczos", "spline16", "spline36". The resize runs in zimg with
     /// color_conversion="accurate" and in libswscale with "fast"; a kernel
     /// that library lacks is an error. "accurate" with fps_conversion="blend"
-    /// or "motion", and float32 output without color_conversion, accept only
-    /// "nearest", "bilinear", "bicubic" and "lanczos": the library there
-    /// depends on the source or the FFmpeg build. Ignored when neither
-    /// `width` nor `height` is set. An error with device="cuda" (NVDEC's
-    /// scaler resizes there), even without them; with
-    /// hardware_acceleration=True the whole resize runs on the CPU.
+    /// or "motion", and unset color_conversion, accept only "nearest",
+    /// "bilinear", "bicubic" and "lanczos": the library there depends on the
+    /// source or the FFmpeg build. Ignored when neither `width` nor `height`
+    /// is set. An error with device="cuda" (NVDEC's scaler resizes there),
+    /// even without them; with hardware_acceleration=True the whole resize
+    /// runs on the CPU.
     #[pyo3(get, set)]
     resize_filter: Option<String>,
     /// Kernel parameters; see `ResizeParams`. Need `resize_filter`; an

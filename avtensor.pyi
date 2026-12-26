@@ -116,13 +116,12 @@ class VideoStreamRequest:
     # masters or colorimetric measurement (with dtype="float32", on the CPU:
     # device output is uint8).
     hdr_mode: Literal["tonemap", "raw"] | None
-    # YUV->RGB conversion: "fast" (libswscale's default path) or "accurate"
-    # (zimg: exact float output, round-to-nearest uint8). Defaults to "fast"
-    # for uint8 (bit-identical to earlier releases) and "accurate" for
-    # float32 (falling back to "fast" with a warning when FFmpeg lacks
-    # zscale/libzimg). The fast path biases uint8 low by ~0.5-1.4 code values
-    # per channel on 4:2:0 sources and scales float32 by 255/256. "accurate"
-    # is not supported with device="cuda".
+    # YUV->RGB conversion: "accurate" (zimg: exact float output, round-to-nearest
+    # uint8) or "fast" (libswscale's default path). Defaults to "accurate" for
+    # both uint8 and float32 (falling back to "fast" with a warning when FFmpeg
+    # lacks zscale/libzimg). The fast path biases uint8 low by ~0.5-1.5 code
+    # values per channel on 4:2:0 sources and scales float32 by 255/256.
+    # "accurate" is not supported with device="cuda".
     color_conversion: Literal["fast", "accurate"] | None
     # Resampling kernel for width/height resizes; unset is bicubic.
     # libswscale: nearest, fast_bilinear, bilinear, bicubic, bicublin,
