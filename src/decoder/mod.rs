@@ -872,7 +872,7 @@ struct AudioTiming {
 /// `end_time`, they lie past the window's end).
 ///
 /// Returns the number of samples in `frame_data` and the timestamp of the
-/// first one (stream seconds). `frames` hold views of `frame_data`, which
+/// first one (stream seconds). `frames` hold ranges in `frame_data`, which
 /// are moved with the samples.
 fn align_audio(
     frame_data: &mut tch::Tensor,
@@ -902,10 +902,8 @@ fn align_audio(
             _ => 0,
         }
     };
-    let base = frame_data.data_ptr() as usize;
-    let element_size = frame_data.kind().elt_size_in_bytes();
     let gaps = if timing.fill_gaps {
-        find_gaps(frames, base, element_size, sample_rate, timing)
+        find_gaps(frames, sample_rate, timing)
     } else {
         Vec::new()
     };
@@ -945,27 +943,23 @@ fn align_audio(
         );
     }
 
-    // Move the frames' views with their samples, dropping any pushed out.
+    // Move the frames' ranges with their samples, dropping any pushed out.
     let capacity = frame_data.size()[1];
     let mut kept = Vec::with_capacity(frames.len());
     for mut frame in frames.drain(..) {
-        if let Frame::Audio { data, .. } = &mut frame {
-            if data.numel() == 0 {
-                // An empty view (written to a full buffer) has no address.
+        if let Frame::Audio { samples, .. } = &mut frame {
+            if samples.is_empty() {
                 kept.push(frame);
                 continue;
             }
-            let Some(at) = (data.data_ptr() as usize).checked_sub(base) else {
-                bail!("audio frame view outside the output buffer");
-            };
-            let at = (at / element_size) as i64;
+            let at = samples.start;
             let run = runs.partition_point(|&(start, _)| start <= at) - 1;
             let offset = at + runs[run].1;
-            let length = data.size()[1].min(capacity - offset);
+            let length = (samples.end - at).min(capacity - offset);
             if length <= 0 {
                 continue;
             }
-            *data = frame_data.f_narrow(1, offset, length)?;
+            *samples = offset..offset + length;
         }
         kept.push(frame);
     }
@@ -1026,13 +1020,7 @@ struct AudioGap {
 /// timestamps from block sizes, which puts single frames up to 14 ms off.)
 /// An overlap, a frame that starts before the previous one ends, is not a
 /// gap: its samples stay contiguous.
-fn find_gaps(
-    frames: &[Frame],
-    base: usize,
-    element_size: usize,
-    sample_rate: u32,
-    timing: &AudioTiming,
-) -> Vec<AudioGap> {
+fn find_gaps(frames: &[Frame], sample_rate: u32, timing: &AudioTiming) -> Vec<AudioGap> {
     let threshold = gap_threshold(timing.tick, sample_rate);
     let precision = 2.0 * timing.tick + 2.0 / sample_rate.max(1) as f64;
     struct Written {
@@ -1044,7 +1032,7 @@ fn find_gaps(
     let mut written = Vec::with_capacity(frames.len());
     for frame in frames {
         let Frame::Audio {
-            data,
+            samples,
             pts,
             nb_samples,
             sample_rate: frame_rate,
@@ -1058,15 +1046,12 @@ fn find_gaps(
         } else {
             sample_rate.max(1) as f64
         };
-        if data.numel() == 0 {
+        if samples.is_empty() {
             continue;
         }
-        let Some(at) = (data.data_ptr() as usize).checked_sub(base) else {
-            return Vec::new();
-        };
         written.push(Written {
-            at: (at / element_size) as i64,
-            len: data.size()[1],
+            at: samples.start,
+            len: samples.end - samples.start,
             pts: (*pts != AV_NOPTS_VALUE).then(|| frame.pts_seconds()),
             duration: *nb_samples as f64 / rate,
         });
@@ -1124,8 +1109,7 @@ fn find_gaps(
 /// it moves (never less than the run before it); a run lasts until the next
 /// one starts. The space the moves open is zeroed, and samples moved past
 /// the end of the tensor are dropped. Returns how many samples the tensor
-/// then holds. Works on tensor views only, so frame views into the buffer
-/// stay valid.
+/// then holds. The caller updates the sample ranges after the move.
 fn spread_samples(
     frame_data: &mut tch::Tensor,
     written: i64,
@@ -3322,7 +3306,10 @@ fn trim_cli_output(frame_data: &mut tch::Tensor, rows: i64, frames: &[Frame]) {
         let at = view.data_ptr() as usize;
         at >= start && at + view.numel() * view.kind().elt_size_in_bytes() <= end
     };
-    if !frames.iter().all(|frame| inside(frame.data())) {
+    if !frames
+        .iter()
+        .all(|frame| matches!(frame, Frame::Video { data, .. } if inside(data)))
+    {
         log::debug!("Not trimming the CLI-mode output: a frame view reaches past it");
         return;
     }
@@ -3468,45 +3455,24 @@ fn drain_sink(
             }
         }
 
-        // Fetch a slice of the destination Tensor to copy the decoded frames to.
-        let (dest, step) = match stream_type {
+        let frame = match stream_type {
             StreamType::Video => {
-                let step = 1;
-                let slice = frame_data.f_i(*frame_data_ptr as i64..(*frame_data_ptr as i64) + step);
-                (slice, step)
+                let at = *frame_data_ptr as i64;
+                let dest = frame_data
+                    .f_i(at..at + 1)
+                    .map_err(|e| FilterFrameError::NoStorageAvailable(anyhow!(e)))?;
+                *frame_data_ptr += 1;
+                frame_pts.push(pts_to_seconds(filtered_frame.pts, filtered_frame.time_base));
+                convert_video_frame(&filtered_frame, dest)
             }
-            StreamType::Audio => {
-                let max_idx = frame_data.size().get(1).copied().unwrap_or(0) as usize;
-                let max_step = max_idx - *frame_data_ptr;
-
-                let step = min(filtered_frame.nb_samples as usize, max_step);
-                let end = *frame_data_ptr as i64 + step as i64;
-
-                // Because audio frames typically contain multiple samples, it may be the case we haven't allocated sufficient
-                // storage. In this case we truncate the yielded audio frame to the size of the remaining storage.
-                if step < filtered_frame.nb_samples as usize {
-                    log::debug!(
-                        "Not enough storage allocated for audio frame, truncating to fit. \
-                         frame_data_ptr: {}, step: {}, frame_data size: {:?}",
-                        *frame_data_ptr,
-                        step,
-                        frame_data.size()
-                    );
-                }
-
-                let slice = frame_data.f_i((.., *frame_data_ptr as i64..end));
-                (slice, step as i64)
-            }
-        };
-
-        let dest = dest.map_err(|e| FilterFrameError::NoStorageAvailable(anyhow!(e)))?;
-        *frame_data_ptr += step as usize;
-        if stream_type == StreamType::Video {
-            frame_pts.push(pts_to_seconds(filtered_frame.pts, filtered_frame.time_base));
+            StreamType::Audio => write_audio_frame(
+                &filtered_frame,
+                frame_data,
+                frame_data_ptr,
+                filtered_frame.time_base,
+            ),
         }
-
-        let frame = convert_frame_to_tensor(stream_type, &filtered_frame, dest)
-            .map_err(FilterFrameError::Unexpected)?;
+        .map_err(FilterFrameError::Unexpected)?;
         filtered_frames.push(frame);
     }
     Ok(filtered_frames)
@@ -3545,8 +3511,8 @@ pub enum Frame {
         best_effort_timestamp: i64,
         // Time base for the timestamps in this frame. In the future, this field may be set on frames output by decoders or filters, but its value will be by default ignored on input to encoders or filters.
         time_base: AVRational,
-        // Frame data as Tensor [C, T].
-        data: tch::Tensor,
+        // Written sample range in the stream's [C, T] buffer, after clipping.
+        samples: std::ops::Range<i64>,
     },
 }
 
@@ -3586,7 +3552,7 @@ impl PartialEq for Frame {
                     pts: l_pts,
                     best_effort_timestamp: l_best_effort_timestamp,
                     time_base: l_time_base,
-                    data: l_data,
+                    samples: l_samples,
                 },
                 Self::Audio {
                     sample_rate: r_sample_rate,
@@ -3594,14 +3560,14 @@ impl PartialEq for Frame {
                     pts: r_pts,
                     best_effort_timestamp: r_best_effort_timestamp,
                     time_base: r_time_base,
-                    data: r_data,
+                    samples: r_samples,
                 },
             ) => {
                 l_sample_rate == r_sample_rate
                     && l_nb_samples == r_nb_samples
                     && l_pts == r_pts
                     && l_best_effort_timestamp == r_best_effort_timestamp
-                    && l_data == r_data
+                    && l_samples == r_samples
                     && l_time_base.num == r_time_base.num
                     && l_time_base.den == r_time_base.den
             }
@@ -3641,11 +3607,13 @@ impl Frame {
         pts_to_seconds(best_effort_timestamp, time_base)
     }
 
-    #[allow(dead_code)]
-    pub fn data(&self) -> &tch::Tensor {
+    #[cfg(test)]
+    fn view(&self, output: &tch::Tensor) -> tch::Tensor {
         match self {
-            Frame::Video { data, .. } => data,
-            Frame::Audio { data, .. } => data,
+            Frame::Video { data, .. } => data.shallow_clone(),
+            Frame::Audio { samples, .. } => {
+                output.narrow(1, samples.start, samples.end - samples.start)
+            }
         }
     }
 }
@@ -3680,7 +3648,7 @@ impl Debug for Frame {
                 pts,
                 best_effort_timestamp,
                 time_base,
-                data,
+                samples,
             } => f
                 .debug_struct("AudioFrame")
                 .field("sample_rate", sample_rate)
@@ -3692,7 +3660,7 @@ impl Debug for Frame {
                     "best_effort_timestamp_seconds",
                     &self.best_effort_timestamp_seconds(),
                 )
-                .field("data_shape", &data.size())
+                .field("samples", samples)
                 .field("time_base", time_base)
                 .finish(),
         }
@@ -4097,7 +4065,7 @@ fn direct_convert_frame(
 }
 
 /// Converts a decoded audio frame straight into the output tensor via the
-/// direct passthrough path, mirroring the filter-graph path's slicing and
+/// direct passthrough path, mirroring the filter-graph path's writes and
 /// truncation behavior. Returns `None` when the frame is dropped (before the
 /// seek start, or no storage left).
 fn direct_convert_audio_frame(
@@ -4123,128 +4091,69 @@ fn direct_convert_audio_frame(
         }
     }
 
-    let max_idx = frame_data.size().get(1).copied().unwrap_or(0) as usize;
-    let max_step = max_idx.saturating_sub(*frame_data_ptr);
-    let step = min(frame.nb_samples as usize, max_step);
-    if step == 0 {
+    if frame.nb_samples == 0 || *frame_data_ptr >= frame_data.size2()?.1 as usize {
         log::warn!("Insufficient storage available for decoded audio, dropping frame");
         return Ok(None);
     }
-    if step < frame.nb_samples as usize {
-        // Storage is sized from a duration estimate; mirror the graph path
-        // and truncate the final frame to the remaining space.
-        log::debug!(
-            "Not enough storage allocated for audio frame, truncating to fit. \
-             frame_data_ptr: {}, step: {}, frame_data size: {:?}",
-            *frame_data_ptr,
-            step,
-            frame_data.size()
-        );
-    }
-    let end = *frame_data_ptr as i64 + step as i64;
-    let mut dest = frame_data
-        .f_i((.., *frame_data_ptr as i64..end))
-        .context("Failed to slice destination tensor")?;
-    convert_audio_into_tensor(frame, &mut dest)
+    write_audio_frame(frame, frame_data, frame_data_ptr, time_base).map(Some)
+}
+
+/// Both passthrough and filtered audio write into the preallocated [C, T]
+/// buffer. Track offsets for gap filling without building tensor views.
+fn write_audio_frame(
+    frame: &AVFrame,
+    frame_data: &mut tch::Tensor,
+    frame_data_ptr: &mut usize,
+    time_base: AVRational,
+) -> anyhow::Result<Frame> {
+    let start = *frame_data_ptr;
+    let step = convert_audio_into_tensor(frame, frame_data, start)
         .context("Failed to convert audio frame to tensor")?;
     *frame_data_ptr += step;
-
-    Ok(Some(Frame::Audio {
+    Ok(Frame::Audio {
         sample_rate: frame.sample_rate,
         nb_samples: frame.nb_samples,
         pts: frame.pts,
         best_effort_timestamp: frame.best_effort_timestamp,
         time_base,
-        data: dest,
-    }))
+        samples: start as i64..*frame_data_ptr as i64,
+    })
 }
 
-fn convert_frame_to_tensor(
-    stream_type: StreamType,
-    frame: &AVFrame,
-    mut destination: tch::Tensor,
-) -> Result<Frame, anyhow::Error> {
-    match stream_type {
-        StreamType::Video => {
-            let width = frame.width;
-            let height = frame.height;
-            let pts = frame.pts;
-            let best_effort_timestamp = frame.best_effort_timestamp;
-            let time_base = frame.time_base;
+fn convert_video_frame(frame: &AVFrame, mut destination: tch::Tensor) -> anyhow::Result<Frame> {
+    let width = frame.width;
+    let height = frame.height;
+    let pts = frame.pts;
+    let best_effort_timestamp = frame.best_effort_timestamp;
+    let time_base = frame.time_base;
 
-            // Convert AVFrame to Tensor.
-            match frame.format {
-                f if f == ffi::AV_PIX_FMT_RGB24 => {
-                    log::trace!("Decoding RGB24 frame");
-                    conversion::convert_rgb24_frame_to_tensor(frame, &mut destination)?
-                }
-                f if f == ffi::AV_PIX_FMT_GBRPF32LE => {
-                    log::trace!("Decoding planar float frame");
-                    conversion::convert_gbrpf32_frame_to_tensor(frame, &mut destination)?
-                }
-                other => {
-                    bail!(
+    // Convert AVFrame to Tensor.
+    match frame.format {
+        f if f == ffi::AV_PIX_FMT_RGB24 => {
+            log::trace!("Decoding RGB24 frame");
+            conversion::convert_rgb24_frame_to_tensor(frame, &mut destination)?
+        }
+        f if f == ffi::AV_PIX_FMT_GBRPF32LE => {
+            log::trace!("Decoding planar float frame");
+            conversion::convert_gbrpf32_frame_to_tensor(frame, &mut destination)?
+        }
+        other => {
+            bail!(
                         "Unsupported pixel format: {other}. Only AV_PIX_FMT_RGB24 ({}) and AV_PIX_FMT_GBRPF32LE ({}) are currently supported.",
                         ffi::AV_PIX_FMT_RGB24,
                         ffi::AV_PIX_FMT_GBRPF32LE
                     );
-                }
-            };
-
-            Ok(Frame::Video {
-                width,
-                height,
-                pts,
-                best_effort_timestamp,
-                data: destination,
-                time_base,
-            })
         }
-        StreamType::Audio => {
-            let sample_rate = frame.sample_rate;
-            let nb_samples = frame.nb_samples;
-            let pts = frame.pts;
-            let best_effort_timestamp = frame.best_effort_timestamp;
-            let time_base = frame.time_base;
+    };
 
-            convert_audio_into_tensor(frame, &mut destination)
-                .context("Failed to convert audio frame to tensor")?;
-
-            Ok(Frame::Audio {
-                sample_rate,
-                nb_samples,
-                pts,
-                best_effort_timestamp,
-                time_base,
-                data: destination,
-            })
-        }
-    }
-}
-
-impl TryFrom<(StreamType, &AVFrame)> for Frame {
-    type Error = anyhow::Error;
-
-    fn try_from((stream_type, frame): (StreamType, &AVFrame)) -> Result<Self, Self::Error> {
-        match stream_type {
-            StreamType::Video => {
-                let dest = tch::Tensor::empty(
-                    [1, frame.height as i64, frame.width as i64, 3],
-                    (tch::Kind::Uint8, tch::Device::Cpu),
-                );
-                convert_frame_to_tensor(stream_type, frame, dest)
-            }
-            StreamType::Audio => {
-                let nb_samples = frame.nb_samples;
-                let num_channels = frame.ch_layout().nb_channels;
-                let dest = tch::Tensor::empty(
-                    [nb_samples as i64, num_channels as i64],
-                    (tch::Kind::Float, tch::Device::Cpu),
-                );
-                convert_frame_to_tensor(stream_type, frame, dest)
-            }
-        }
-    }
+    Ok(Frame::Video {
+        width,
+        height,
+        pts,
+        best_effort_timestamp,
+        data: destination,
+        time_base,
+    })
 }
 
 /// Returns the FFmpeg string name for a color metadata enum value,
@@ -7105,12 +7014,13 @@ mod tests {
                         stream.decoded_frames.len()
                     );
 
+                    let output = stream.data.as_ref().context("decoded stream data")?;
                     match stream.stream_type() {
                         StreamType::Video => {
                             let num_frames: usize = stream
                                 .decoded_frames
                                 .iter()
-                                .map(|f| *f.data().size().first().unwrap_or(&0) as usize)
+                                .map(|f| *f.view(output).size().first().unwrap_or(&0) as usize)
                                 .sum();
                             let num_expected_frames = (frame_rate as f64 * end_time) as usize; // TODO (rikheijdens): Should this be 60 or 59 for 2 seconds of video at 30 FPS
                             log::info!(
@@ -7126,19 +7036,19 @@ mod tests {
                             let num_audio_samples: usize = stream
                                 .decoded_frames
                                 .iter()
-                                .map(|f| *f.data().size().last().unwrap_or(&0) as usize)
+                                .map(|f| *f.view(output).size().last().unwrap_or(&0) as usize)
                                 .sum();
                             let num_samples_in_last_frame = stream
                                 .decoded_frames
                                 .last()
-                                .map(|f| f.data().size().last().copied().unwrap_or(0))
+                                .map(|f| f.view(output).size().last().copied().unwrap_or(0))
                                 .unwrap_or(0);
 
                             log::info!(
                                 "Total num audio samples: {}, stream.decoded_frames.len(): {}, last frame shape: {:?}",
                                 num_audio_samples,
                                 stream.decoded_frames.len(),
-                                stream.decoded_frames.last().map(|f| f.data().size())
+                                stream.decoded_frames.last().map(|f| f.view(output).size())
                             );
 
                             // TODO (rikheijdens): Need to trim to the exact right size but we can also do this at a higher level.
@@ -7792,7 +7702,7 @@ mod tests {
         let output = data.data_ptr() as usize..data.data_ptr() as usize + data.numel();
         assert!(!stream.decoded_frames.is_empty());
         for frame in &stream.decoded_frames {
-            let view = frame.data().data_ptr() as usize;
+            let view = frame.view(&data).data_ptr() as usize;
             assert!(output.contains(&view), "frame view outside the output");
         }
         Ok(())
@@ -9286,7 +9196,7 @@ mod tests {
                     num: 1,
                     den: sample_rate,
                 },
-                data: data.f_narrow(1, at, length)?,
+                samples: at..at + length,
             });
             at += length;
         }
@@ -9297,8 +9207,8 @@ mod tests {
         Ok(Vec::<f32>::try_from(data.get(0))?)
     }
 
-    fn views(frames: &[Frame]) -> anyhow::Result<Vec<Vec<f32>>> {
-        frames.iter().map(|f| row(f.data())).collect()
+    fn views(data: &tch::Tensor, frames: &[Frame]) -> anyhow::Result<Vec<Vec<f32>>> {
+        frames.iter().map(|f| row(&f.view(data))).collect()
     }
 
     /// The frames' views follow their samples; an empty view (written to a
@@ -9319,7 +9229,7 @@ mod tests {
         assert_eq!((samples, start_time), (8, Some(0.5)));
         assert_eq!(row(&data)?, vec![0., 0., 1., 2., 3., 4., 5., 6.]);
         assert_eq!(
-            views(&frames)?,
+            views(&data, &frames)?,
             vec![vec![1., 2., 3.], vec![4., 5., 6.], vec![]]
         );
 
@@ -9328,7 +9238,7 @@ mod tests {
         let (samples, _) = align_audio(&mut data, 8, &timing, Some(-0.5), &NO_SEEK, &mut frames)?;
         assert_eq!(samples, 8);
         assert_eq!(row(&data)?, vec![0.; 8]);
-        let lengths: Vec<i64> = frames.iter().map(|f| f.data().size()[1]).collect();
+        let lengths: Vec<i64> = frames.iter().map(|f| f.view(&data).size()[1]).collect();
         assert_eq!(lengths, vec![0], "the moved views and the empty one");
         Ok(())
     }
@@ -9361,7 +9271,7 @@ mod tests {
             .chain(std::iter::repeat_n(0., 10))
             .collect();
         assert_eq!(out, expected);
-        let starts: Vec<f32> = views(&frames)?.iter().map(|v| v[0]).collect();
+        let starts: Vec<f32> = views(&data, &frames)?.iter().map(|v| v[0]).collect();
         assert_eq!(starts, vec![1., 21., 41.]);
 
         // A gap that pushes samples past the buffer drops them.
@@ -9375,7 +9285,11 @@ mod tests {
             &mut frames,
         )?;
         assert_eq!(samples, 70);
-        assert_eq!(views(&frames)?.len(), 2, "the third frame no longer fits");
+        assert_eq!(
+            views(&data, &frames)?.len(),
+            2,
+            "the third frame no longer fits"
+        );
         Ok(())
     }
 
@@ -9385,15 +9299,9 @@ mod tests {
     #[test]
     fn test_find_gaps_ignores_timestamp_noise() -> anyhow::Result<()> {
         let gaps = |lengths: &[i64], pts: &[i64]| -> anyhow::Result<Vec<AudioGap>> {
-            let (data, frames) = audio_frames(1000, lengths, pts, 1000)?;
+            let (_, frames) = audio_frames(1000, lengths, pts, 1000)?;
             let start = StreamStart::default();
-            Ok(find_gaps(
-                &frames,
-                data.data_ptr() as usize,
-                4,
-                1000,
-                &timing(start, 1000),
-            ))
+            Ok(find_gaps(&frames, 1000, &timing(start, 1000)))
         };
         // 1 ms jitter (a Matroska tick) either way.
         assert!(gaps(&[20; 5], &[0, 21, 40, 61, 80])?.is_empty());

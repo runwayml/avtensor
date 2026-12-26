@@ -1,9 +1,8 @@
 use anyhow::{bail, Context};
 use rsmpeg::avutil::{get_sample_fmt_name, AVFrame};
-use rsmpeg::ffi::{self, AVChannelLayout, AVSampleFormat};
+use rsmpeg::ffi::{self, AVChannelLayout};
 use rsmpeg::swresample::SwrContext;
 use std::cmp::min;
-use std::num::NonZeroI32;
 use tch::IndexOp;
 
 /// Converts the rgb24 frame into the provided destination Tensor.
@@ -192,10 +191,13 @@ pub fn convert_rgb24_tensor_to_avframe(tensor: &tch::Tensor) -> Result<AVFrame, 
     Ok(frame)
 }
 
+/// Write into the full [channels, samples] output starting at `offset`.
+/// Return the number of samples per channel that fit in the buffer.
 pub fn convert_audio_into_tensor(
     frame: &AVFrame,
     dest: &mut tch::Tensor,
-) -> Result<(), anyhow::Error> {
+    offset: usize,
+) -> Result<usize, anyhow::Error> {
     match frame.format {
         ffi::AV_SAMPLE_FMT_U8
         | ffi::AV_SAMPLE_FMT_U8P
@@ -214,34 +216,26 @@ pub fn convert_audio_into_tensor(
                     .map(|s| s.to_str().unwrap_or_default())
                     .unwrap_or("unknown format")
             );
-            convert_audio_into_fltp_tensor(frame, dest)?;
+            convert_audio_into_fltp_tensor(frame, dest, offset)
         }
         ffi::AV_SAMPLE_FMT_FLTP => {
             // 32-bit floating point planar format, this does not require a dtype conversion using swscale since
             // it is already in the expected output format.
             log::trace!("Decoding audio frame with AV_SAMPLE_FMT_FLTP format");
-            convert_fltp_frame_into_tensor(frame, dest)?;
+            convert_fltp_frame_into_tensor(frame, dest, offset)
         }
         other => {
             log::warn!("Decoding frame with unsupported audio format: {other:?}");
             bail!("Unsupported audio format: {other:?}");
         }
     }
-
-    Ok(())
-}
-
-/// Return number of bytes per sample, return `None` when sample format is unknown.
-pub fn get_bytes_per_sample(sample_fmt: AVSampleFormat) -> Option<usize> {
-    NonZeroI32::new(unsafe { ffi::av_get_bytes_per_sample(sample_fmt) })
-        .map(NonZeroI32::get)
-        .and_then(|x| x.try_into().ok())
 }
 
 fn convert_fltp_frame_into_tensor(
     frame: &AVFrame,
     dest: &mut tch::Tensor,
-) -> Result<(), anyhow::Error> {
+    offset: usize,
+) -> Result<usize, anyhow::Error> {
     // Ensure the frame is in the expected format.
     if frame.format != ffi::AV_SAMPLE_FMT_FLTP {
         return Err(anyhow::anyhow!(
@@ -250,23 +244,19 @@ fn convert_fltp_frame_into_tensor(
             frame.format
         ));
     }
-    let bps = get_bytes_per_sample(frame.format).unwrap_or(0);
-    let num_samples = frame.nb_samples;
-    let num_channels = frame.ch_layout().nb_channels as usize;
-
-    let num_channels_in_tensor = dest.size().first().copied().unwrap_or(0) as usize;
-    let num_samples_in_tensor = dest.size().get(1).copied().unwrap_or(0) as usize;
-    if num_channels_in_tensor != num_channels {
-        return Err(anyhow::anyhow!(
-            "Expected destination Tensor to have dimensions [{}, T], got {:?}",
-            num_channels,
-            dest.size()
-        ));
+    let (channels, capacity) = dest.size2()?;
+    let num_channels = usize::try_from(frame.ch_layout().nb_channels)?;
+    let capacity = usize::try_from(capacity)?;
+    anyhow::ensure!(
+        channels as usize == num_channels && dest.device() == tch::Device::Cpu
+            && dest.kind() == tch::Kind::Float && dest.is_contiguous() && offset <= capacity,
+        "Expected contiguous CPU float audio buffer [{num_channels}, T] with room for offset {offset}"
+    );
+    let count = min(usize::try_from(frame.nb_samples)?, capacity - offset);
+    if count == 0 {
+        return Ok(0);
     }
-
-    let num_samples_to_copy = min(num_samples as usize, num_samples_in_tensor);
-    let plane_size = num_samples_to_copy as usize * bps;
-
+    let base = dest.data_ptr().cast::<f32>();
     for i in 0..num_channels {
         let data_ptr = unsafe {
             if frame.extended_data.is_null() {
@@ -275,21 +265,25 @@ fn convert_fltp_frame_into_tensor(
                 *frame.extended_data.add(i)
             }
         };
-        let p_dst = dest.i(i as i64).data_ptr() as *mut u8;
-        if !data_ptr.is_null() && plane_size > 0 {
+        if !data_ptr.is_null() {
+            // SAFETY: the contiguous [C, T] output owns T floats per channel.
+            // The clipped write fits in row i. FFmpeg owns a separate FLTP
+            // plane of at least count samples, potentially unaligned.
             unsafe {
-                std::ptr::copy_nonoverlapping(data_ptr, p_dst, plane_size);
+                let dst = base.add(i * capacity + offset).cast::<u8>();
+                std::ptr::copy_nonoverlapping(data_ptr, dst, count * size_of::<f32>());
             }
         }
     }
 
-    Ok(())
+    Ok(count)
 }
 
 fn convert_audio_into_fltp_tensor(
     frame: &AVFrame,
     dest: &mut tch::Tensor,
-) -> Result<(), anyhow::Error> {
+    offset: usize,
+) -> Result<usize, anyhow::Error> {
     let context = SwrContext::new(
         &frame.ch_layout(),
         ffi::AV_SAMPLE_FMT_FLTP,
@@ -315,7 +309,7 @@ fn convert_audio_into_fltp_tensor(
             )
         })?;
 
-    convert_fltp_frame_into_tensor(&converted_frame, dest)
+    convert_fltp_frame_into_tensor(&converted_frame, dest, offset)
 }
 
 #[allow(dead_code)]
@@ -423,9 +417,19 @@ mod tests {
 
         let frame =
             convert_fltp_tensor_to_avframe(&src_tensor, *channel_layout, sample_rate as i32)?;
-        convert_fltp_frame_into_tensor(&frame, &mut dest_tensor)?;
+        convert_fltp_frame_into_tensor(&frame, &mut dest_tensor, 0)?;
 
         assert!(src_tensor.allclose(&dest_tensor, 1e-05, 1e-08, false));
+
+        // A final partial frame must preserve the prefix of both channels.
+        let mut tail = tch::Tensor::zeros([2, 7], (Kind::Float, Device::Cpu));
+        assert_eq!(convert_audio_into_tensor(&frame, &mut tail, 4)?, 3);
+        assert!(tail
+            .narrow(1, 0, 4)
+            .equal(&tch::Tensor::zeros([2, 4], (Kind::Float, Device::Cpu))));
+        assert!(tail.narrow(1, 4, 3).equal(&src_tensor.narrow(1, 0, 3)));
+        assert_eq!(convert_audio_into_tensor(&frame, &mut tail, 7)?, 0);
+        assert!(convert_audio_into_tensor(&frame, &mut tail, 8).is_err());
         Ok(())
     }
 
@@ -442,7 +446,7 @@ mod tests {
     #[test_case::test_case(ffi::AV_SAMPLE_FMT_S64, 1e-05, 1e-06; "signed 64-bit integer")]
     #[test_case::test_case(ffi::AV_SAMPLE_FMT_S64P, 1e-05, 1e-06; "signed 64-bit integer (planar)")]
     fn test_convert_audio_into_fltp_tensor(
-        source_format: AVSampleFormat,
+        source_format: ffi::AVSampleFormat,
         rtol: f64,
         atol: f64,
     ) -> Result<(), anyhow::Error> {
@@ -493,13 +497,13 @@ mod tests {
                 )
             })?;
 
-        convert_audio_into_fltp_tensor(&source_frame, &mut dest_tensor)?;
+        convert_audio_into_fltp_tensor(&source_frame, &mut dest_tensor, 0)?;
 
         // N.b. more lenient tolerances due to lossy conversion from float to int16 and back.
         assert!(src_tensor.allclose(&dest_tensor, rtol, atol, false));
 
         // Test more general `convert_audio_into_tensor` function as well.
-        convert_audio_into_tensor(&source_frame, &mut dest_tensor)?;
+        convert_audio_into_tensor(&source_frame, &mut dest_tensor, 0)?;
         assert!(src_tensor.allclose(&dest_tensor, rtol, atol, false));
         Ok(())
     }

@@ -1020,24 +1020,10 @@ impl DecodeResult {
                 src_stream_index: stream_index,
                 metadata: decoder::StreamMetadata::Audio { sample_rate },
                 data,
-                decoded_frames,
-                frame_pts: _,
                 start_time,
+                ..
             } => DecodeResult::Audio {
-                data: PyTensor(data.map(Ok).unwrap_or_else(|| {
-                    // Audio Frames are captured in [C, T] format, concat along the temporal dimension.
-                    let data = decoded_frames
-                        .into_iter()
-                        .map(|frame| match frame {
-                            Frame::Audio { data, .. } => Ok(data),
-                            Frame::Video { .. } => {
-                                Err(anyhow::anyhow!("Expected audio frame, got video frame"))
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    tch::Tensor::f_cat(&data, 1).context("Failed to stack audio frames into Tensor")
-                })?),
+                data: PyTensor(data.context("Missing decoded audio buffer")?),
                 stream_type,
                 stream_index,
                 sample_rate: sample_rate as usize,
