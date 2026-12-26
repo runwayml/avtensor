@@ -13,7 +13,7 @@
 //! may be pinned host memory. GPU memory per decode follows the chunk, not the
 //! clip length.
 //!
-//! The conversion runs the same libtorch operators, in the same order, as
+//! The conversion skips same-size resizes and otherwise follows
 //! the Python reference it replaces (`F.interpolate(..., mode="bilinear",
 //! antialias=True)` and elementwise float32 math), so its output is
 //! bit-identical to that reference on the same NV12 input.
@@ -1003,6 +1003,16 @@ fn surface_bits(frame: &AVFrame, codec_bits: i32) -> Result<i64, anyhow::Error> 
     }
 }
 
+/// Check each plane after cropping. At native size Y already matches, and
+/// at half size the interleaved UV plane usually does. Keep its strides.
+fn resize_plane(plane: Tensor, size: [i64; 2]) -> Result<Tensor, tch::TchError> {
+    let (_, _, h, w) = plane.size4()?;
+    if [h, w] == size {
+        return Ok(plane);
+    }
+    plane.f_internal_upsample_bilinear2d_aa(size, false, None::<f64>, None::<f64>)
+}
+
 /// `[T, H * 3 / 2, W]` NV12 (uint8) or P010/P016 (int16 holding 16-bit
 /// samples) on the GPU -> `out` `[T, 3, h, w]` uint8: antialiased bilinear
 /// resize of Y and of the half-size UV planes to `size`, then YUV -> RGB
@@ -1075,8 +1085,8 @@ fn nv12_to_rgb_resized(
                 .f_narrow(3, 0, frame.1)?;
             yf = yf.f_narrow(2, 0, frame.0)?.f_narrow(3, 0, frame.1)?;
         }
-        let yy = yf.f_internal_upsample_bilinear2d_aa(size, false, None::<f64>, None::<f64>)?;
-        let cc = cf.f_internal_upsample_bilinear2d_aa(size, false, None::<f64>, None::<f64>)?;
+        let yy = resize_plane(yf, size)?;
+        let cc = resize_plane(cf, size)?;
         let yy = yy.f_select(1, 0)?.f_sub_scalar(yo)?.f_mul_scalar(ys)?;
         let cb = cc.f_select(1, 0)?.f_sub_scalar(co)?.f_mul_scalar(cs)?;
         let cr = cc.f_select(1, 1)?.f_sub_scalar(co)?.f_mul_scalar(cs)?;
@@ -1375,6 +1385,28 @@ impl MetadataReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_reuses_matching_planes_only() -> anyhow::Result<()> {
+        let data = Tensor::arange(120, (Kind::Float, Device::Cpu));
+        let cropped_y = data.view([2, 1, 6, 10]).narrow(2, 0, 5).narrow(3, 0, 9);
+        let uv = data.view([2, 3, 10, 2]).permute([0, 3, 1, 2]);
+        for plane in [cropped_y, uv] {
+            let (_, _, h, w) = plane.size4()?;
+            for size in [[h, w], [h, w + 1], [h - 1, w]] {
+                let expected = plane.f_internal_upsample_bilinear2d_aa(
+                    size,
+                    false,
+                    None::<f64>,
+                    None::<f64>,
+                )?;
+                let actual = resize_plane(plane.shallow_clone(), size)?;
+                assert!(actual.equal(&expected));
+                assert_eq!(actual.data_ptr() == plane.data_ptr(), size == [h, w]);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn peak_takes_each_field_from_the_bitstream_else_the_container() {
