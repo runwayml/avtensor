@@ -388,13 +388,9 @@ impl VideoStreamRequest {
             color_conversion: self
                 .color_conversion
                 .as_deref()
-                .map(decoder::ColorConversion::try_from)
+                .map(str::parse)
                 .transpose()?,
-            resize_filter: self
-                .resize_filter
-                .as_deref()
-                .map(decoder::ResizeFilter::try_from)
-                .transpose()?,
+            resize_filter: self.resize_filter.as_deref().map(str::parse).transpose()?,
             resize_params: self.resize_params.map(Into::into),
             fps_conversion: decoder::FpsConversion::try_from(self.fps_conversion.as_deref())?,
             scene_cuts: decoder::SceneCuts::try_from(self.scene_cuts.as_deref())?,

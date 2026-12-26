@@ -14,6 +14,7 @@ use std::fmt::{Debug, Display};
 use std::{
     cmp::min,
     ffi::{CStr, CString},
+    str::FromStr,
 };
 use tch::IndexOp;
 
@@ -4500,10 +4501,10 @@ impl ResizeFilter {
     }
 }
 
-impl TryFrom<&str> for ResizeFilter {
-    type Error = anyhow::Error;
+impl FromStr for ResizeFilter {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|filter| filter.name() == value)
@@ -4644,10 +4645,10 @@ fn resolve_output_size(src_w: i64, src_h: i64, req: &VideoStreamRequest) -> (i64
     }
 }
 
-impl TryFrom<&str> for ColorConversion {
-    type Error = anyhow::Error;
+impl FromStr for ColorConversion {
+    type Err = anyhow::Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "fast" => Ok(Self::Fast),
             "accurate" => Ok(Self::Accurate),
@@ -10821,9 +10822,20 @@ mod tests {
     #[test]
     fn test_resize_filter_parse() {
         for filter in ResizeFilter::ALL {
-            assert_eq!(ResizeFilter::try_from(filter.name()).unwrap(), filter);
+            assert_eq!(filter.name().parse::<ResizeFilter>().unwrap(), filter);
         }
-        assert!(ResizeFilter::try_from("neighbor").is_err());
+        assert!("neighbor".parse::<ResizeFilter>().is_err());
+    }
+
+    #[test]
+    fn test_color_conversion_parse() {
+        for (name, expected) in [
+            ("fast", ColorConversion::Fast),
+            ("accurate", ColorConversion::Accurate),
+        ] {
+            assert_eq!(name.parse::<ColorConversion>().unwrap(), expected);
+        }
+        assert!("unknown".parse::<ColorConversion>().is_err());
     }
 
     /// The scale filter rejects BT.2020 constant-luminance input, so the
