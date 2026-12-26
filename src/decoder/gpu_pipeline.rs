@@ -636,15 +636,23 @@ impl GpuPipeline {
         time_base: ffi::AVRational,
         start_time: Option<f64>,
     ) -> Result<(), anyhow::Error> {
-        match self.fps.as_mut() {
-            None => {
-                // No resampling: every frame from the window start on.
-                if start_time.is_some_and(|s| ts_seconds(pts, time_base) < s) {
-                    return Ok(());
-                }
+        let retired = if let Some(fps) = self.fps.as_mut() {
+            let slots = fps.push(pts, duration, time_base);
+            self.fill(
+                slots,
+                frame_data,
+                frame_data_ptr,
+                frame_pts,
+                frames,
+                start_time,
+            )?;
+            self.held.replace(surface)
+        } else {
+            let seconds = ts_seconds(pts, time_base);
+            if !start_time.is_some_and(|s| seconds < s) {
                 self.emit(
                     &surface,
-                    ts_seconds(pts, time_base),
+                    seconds,
                     frame_data,
                     frame_data_ptr,
                     frame_pts,
@@ -652,21 +660,14 @@ impl GpuPipeline {
                     time_base,
                     pts,
                 )?;
-                return Ok(());
             }
-            Some(fps) => {
-                let slots = fps.push(pts, duration, time_base);
-                self.fill(
-                    slots,
-                    frame_data,
-                    frame_data_ptr,
-                    frame_pts,
-                    frames,
-                    start_time,
-                )?;
-            }
+            Some(surface)
+        };
+        // emit copies into staging on the session's stream. Only retire
+        // the prior FPS picture after every slot that needs it is queued.
+        if let (Some(Surface::Nvdec(picture)), Some(session)) = (retired, self.nvdec.as_mut()) {
+            session.recycle(picture);
         }
-        self.held = Some(surface);
         Ok(())
     }
 

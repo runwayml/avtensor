@@ -479,6 +479,32 @@ fn gpu_parity(name: &str, req: Req, min_psnr: f64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reusing a compact NVDEC buffer must never overwrite the picture held
+/// for resampling, including B-frames returned together at end of stream.
+#[test_case("base.mp4"; "nv12")]
+#[test_case("pq_meta.mp4"; "p016")]
+#[ignore = "requires an NVIDIA GPU with NVDEC"]
+fn gpu_parity_held_pictures(name: &str) -> anyhow::Result<()> {
+    init_logger();
+    load_torch_cuda()?;
+    let path = fixture(name)?;
+    let mut req = request(Req::Plain, Some(0));
+    let (native, _) = decode(&path, req.clone(), None)?;
+    req.frame_rate = Some(48.0);
+    let (doubled, pts) = decode(&path, req, None)?;
+    assert_eq!(native.size()[0], 96);
+    assert_eq!(doubled.size()[0], 192);
+    assert_eq!(pts.len(), 192);
+    for (i, t) in pts.iter().enumerate() {
+        assert!((t - i as f64 / 48.0).abs() < 1e-6);
+        assert!(
+            doubled.get(i as i64).equal(&native.get((i / 2) as i64)),
+            "{name}: wrong picture for slot {i}"
+        );
+    }
+    Ok(())
+}
+
 /// AV1 decodes directly on GPUs whose NVDEC has it (not H100).
 #[test_case(Req::Plain; "plain")]
 #[test_case(Req::Fps8; "fps8")]
