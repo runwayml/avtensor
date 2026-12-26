@@ -65,7 +65,8 @@ fn batch_sizes(
 ) -> (i64, i64) {
     let in_px = staged.0 * staged.1;
     let out_px = out.0 * out.1;
-    // NV12 rows, the uint8 RGB and, for host output, its contiguous copy.
+    // Budget for NV12, the packed output rows and any host transfer buffer.
+    // Counting the final rows here keeps the existing chunk boundaries.
     let staging = in_px * 3 / 2 * bytes + 3 * out_px * if host_output { 2 } else { 1 };
     // float32 luma and half-size chroma (twice that while 16-bit samples are
     // widened; full-size chroma for odd sizes), then about a dozen
@@ -907,7 +908,17 @@ impl GpuPipeline {
             nv12 = nv12.f_view_dtype(Kind::Int16)?;
         }
         let (oh, ow) = self.out_size;
-        let rgb = Tensor::f_empty([n, 3, oh, ow], (Kind::Uint8, self.cuda()))?;
+        let rows = frame_data.f_narrow(0, self.first_row, n)?;
+        // Pack into the final rows on the GPU. A host transfer still needs
+        // one contiguous GPU buffer for the entire chunk.
+        let staging_rgb;
+        let rgb = if self.host_output {
+            staging_rgb = Tensor::f_empty([n, oh, ow, 3], (Kind::Uint8, self.cuda()))?;
+            &staging_rgb
+        } else {
+            self.order_after_caller(frame_data)?;
+            &rows
+        };
         let peak = self.peak();
         nv12_to_rgb_resized(
             &nv12,
@@ -917,17 +928,10 @@ impl GpuPipeline {
             peak,
             (oh, ow),
             self.frames_per_convert,
-            &rgb,
+            rgb,
         )?;
-        // Output rows are packed RGB ([T, H, W, 3]).
-        let rows = frame_data.f_narrow(0, self.first_row, n)?;
-        let nhwc = rgb.f_permute([0, 2, 3, 1])?;
         if self.host_output {
-            crate::alloc::copy_to_host(&rows, &nhwc.f_contiguous()?, last, self.pin_memory)?;
-        } else {
-            self.order_after_caller(frame_data)?;
-            let mut rows = rows;
-            rows.f_copy_(&nhwc)?;
+            crate::alloc::copy_to_host(&rows, rgb, last, self.pin_memory)?;
         }
         self.first_row += n;
         self.staged = 0;
@@ -1003,7 +1007,7 @@ fn surface_bits(frame: &AVFrame, codec_bits: i32) -> Result<i64, anyhow::Error> 
 }
 
 /// `[T, H * 3 / 2, W]` NV12 (uint8) or P010/P016 (int16 holding 16-bit
-/// samples) on the GPU -> `out` `[T, 3, h, w]` uint8: antialiased bilinear
+/// samples) on the GPU -> `out` `[T, h, w, 3]` uint8: antialiased bilinear
 /// resize of Y and of the half-size UV planes to `size`, then YUV -> RGB
 /// (and the tone mapping of `color`), in float32, rounded. `frame` is the
 /// (height, width) of the picture within the even `H x W` surface; for an odd
@@ -1093,7 +1097,8 @@ fn nv12_to_rgb_resized(
         let _ = rgb.f_round_()?;
         let _ = rgb.f_clamp_(0, 255)?;
         let mut dst = out.f_narrow(0, i, n)?;
-        dst.f_copy_(&rgb.f_to_kind(Kind::Uint8)?)?;
+        // The permutation is a view. Let copy_ cast and pack in one pass.
+        dst.f_copy_(&rgb.f_permute([0, 2, 3, 1])?)?;
         i += n;
     }
     Ok(())
@@ -1392,6 +1397,44 @@ mod tests {
         // The bitstream's own value wins over the container's.
         let merged = meta(Some(600.0), None).or(meta(Some(1000.0), None));
         assert_eq!(merged.peak(), 6.0);
+    }
+
+    #[test]
+    fn conversion_packs_rgb_into_only_the_requested_rows() -> anyhow::Result<()> {
+        // Three 2x2 NV12 frames with neutral, red and blue chroma. The
+        // last frame is a partial step, between untouched output rows.
+        let nv12 = Tensor::from_slice(&[
+            0u8, 64, 128, 255, 128, 128, // neutral
+            128, 128, 128, 128, 128, 255, // red
+            128, 128, 128, 128, 255, 128, // blue
+        ])
+        .view([3, 3, 2]);
+        let output = Tensor::full([5, 2, 2, 3], 42, (Kind::Uint8, Device::Cpu));
+        nv12_to_rgb_resized(
+            &nv12,
+            (2, 2),
+            StreamColor {
+                kr: 0.299,
+                kb: 0.114,
+                full_range: true,
+                tonemap: None,
+            },
+            8,
+            1.0,
+            (2, 2),
+            2,
+            &output.narrow(0, 1, 3),
+        )?;
+        let expected = [
+            vec![42u8; 12],
+            vec![0, 0, 0, 64, 64, 64, 128, 128, 128, 255, 255, 255],
+            [255, 37, 128].repeat(4),
+            [128, 84, 255].repeat(4),
+            vec![42; 12],
+        ]
+        .concat();
+        assert_eq!(Vec::<u8>::try_from(output.view([-1]))?, expected);
+        Ok(())
     }
 
     fn reader(codec: ffi::AVCodecID) -> MetadataReader {
