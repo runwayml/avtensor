@@ -788,9 +788,7 @@ impl Resampler {
         }
         let mut k = next_out;
         while self.out_time(k) < source.time {
-            let offset = (self.out_time(k) - prev.time).max(0);
-            let alpha = (offset * ALPHA_ONE as i128 / (source.time - prev.time)) as u32;
-            let frame = self.output(&prev, &source, alpha, k)?;
+            let frame = self.output(&prev, &source, k)?;
             self.pending.push(frame);
             k += 1;
         }
@@ -843,19 +841,18 @@ impl Resampler {
         out
     }
 
-    fn output(
-        &mut self,
-        prev: &Source,
-        next: &Source,
-        alpha: u32,
-        pts: i64,
-    ) -> Result<AVFrame, anyhow::Error> {
+    fn output(&mut self, prev: &Source, next: &Source, pts: i64) -> Result<AVFrame, anyhow::Error> {
+        let offset = (self.out_time(pts) - prev.time).max(0);
+        let span = next.time - prev.time;
+        if self.scene_cut {
+            // Compare timestamps before quantizing the blend weight. Only an
+            // exact midpoint ties, in which case keep the previous frame.
+            let nearer = if offset > span / 2 { next } else { prev };
+            return Ok(self.retimed(&nearer.frame, pts));
+        }
+        let alpha = (offset * ALPHA_ONE as i128 / span) as u32;
         if alpha == 0 {
             return Ok(self.retimed(&prev.frame, pts));
-        }
-        if self.scene_cut {
-            let nearer = if alpha > ALPHA_ONE / 2 { next } else { prev };
-            return Ok(self.retimed(&nearer.frame, pts));
         }
         match self.synthesis {
             // As FFmpeg's `framerate` (default `interp_start`/`interp_end`):
@@ -1357,6 +1354,46 @@ mod tests {
         packed.alloc_buffer().unwrap();
         assert!(frame_planes(&packed, &layout).is_err());
         assert!(frame_planes_mut(&mut packed, &layout).is_err());
+    }
+
+    /// At 30 -> 24000/1001 fps, output k falls at source k * 1001/800.
+    /// Phases 0.5000 and 0.5025 both quantize to 128/256, but only the
+    /// former is a tie. The latter must show the next shot.
+    #[test_case(Synthesis::Blend ; "blend")]
+    #[test_case(Synthesis::Motion ; "motion")]
+    fn test_scene_cut_uses_exact_timestamp(synthesis: Synthesis) {
+        let layout = Layout {
+            width: 48,
+            height: 32,
+            chroma_shift: (1, 1),
+            depth: Depth::U8,
+        };
+        let in_tb = AVRational { num: 1, den: 30 };
+        let out_tb = AVRational {
+            num: 1001,
+            den: 24000,
+        };
+        for (k, prev, expected) in [
+            (798, 998, [32, 224]),
+            (400, 500, [32, 224]),
+            (2, 2, [32, 32]),
+        ] {
+            let mut r = Resampler::new(layout, in_tb, out_tb, synthesis, true).unwrap();
+            // Vertical stripes in the first shot, horizontal in the second.
+            let stripe = |v: f64| if v as usize & 1 == 0 { 32 } else { 224 };
+            let mut out = r
+                .push(av_frame(&layout, prev, 1, |x, _, _| stripe(x)))
+                .unwrap();
+            out.extend(
+                r.push(av_frame(&layout, prev + 1, 1, |_, y, _| stripe(y)))
+                    .unwrap(),
+            );
+            assert!(r.scene_cut);
+            out.extend(r.finish());
+            let frame = out.iter().find(|f| f.pts == k).unwrap();
+            let y = frame_planes(frame, &layout).unwrap()[0];
+            assert_eq!(&y.data[..2], &expected, "output frame {k}");
+        }
     }
 
     /// Output frames between two shots repeat the nearer source frame with
