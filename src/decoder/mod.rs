@@ -3714,6 +3714,8 @@ struct DirectVideoScaler {
     /// the HDR standard, as the filter graph's `setparams` tags it (see
     /// [`SourceColorInfo::hdr_defaults`]); otherwise swscale's default.
     untagged_colorspace: ffi::AVColorSpace,
+    /// Current buffersrc → scale link metadata when resize bypasses the graph.
+    resize_color: Option<(ffi::AVColorSpace, ffi::AVColorRange)>,
 }
 
 // SAFETY: the context is owned exclusively by this scaler and all use happens
@@ -3740,6 +3742,7 @@ impl DirectVideoScaler {
             } else {
                 ffi::AVCOL_SPC_UNSPECIFIED
             },
+            resize_color: None,
         }
     }
 
@@ -3871,6 +3874,10 @@ impl DirectVideoScaler {
         // itself was asked to use a single thread.
         scaler.threads = filter_graph_threads();
         scaler.check_matrix = true;
+        // With fps conversion, buffersrc still supplies missing tags.
+        if config.frame_rate.is_none() {
+            scaler.resize_color = Some((decoder.colorspace, decoder.color_range));
+        }
         Some(scaler)
     }
 
@@ -3887,16 +3894,13 @@ impl DirectVideoScaler {
         }
         let ctx = self.context_for(frame)?;
 
-        // Mirror the filter graph's color handling: it forwards the stream's
-        // colorspace and range to buffersrc so the YUV->RGB conversion uses
-        // the tagged metadata rather than a guess. When both are untagged,
-        // leave swscale's defaults in place (same as the graph).
-        let colorspace = if frame.colorspace == ffi::AVCOL_SPC_UNSPECIFIED {
-            self.untagged_colorspace
+        let (colorspace, range) = if let Some(color) = self.resize_color {
+            color
+        } else if frame.colorspace == ffi::AVCOL_SPC_UNSPECIFIED {
+            (self.untagged_colorspace, frame.color_range)
         } else {
-            frame.colorspace
+            (frame.colorspace, frame.color_range)
         };
-        let range = frame.color_range;
         if colorspace != ffi::AVCOL_SPC_UNSPECIFIED || range != ffi::AVCOL_RANGE_UNSPECIFIED {
             let src_range = (range == ffi::AVCOL_RANGE_JPEG) as i32;
             unsafe {
@@ -4102,6 +4106,16 @@ fn direct_convert_frame(
     time_base: AVRational,
     seek: &Seek,
 ) -> Result<Option<Frame>, anyhow::Error> {
+    // FFmpeg's scale filter updates its input link on explicit changes.
+    // buffersrc fills missing tags from that link, even across a seek preroll.
+    if let Some((matrix, range)) = &mut scaler.resize_color {
+        if frame.colorspace != ffi::AVCOL_SPC_UNSPECIFIED {
+            *matrix = frame.colorspace;
+        }
+        if frame.color_range != ffi::AVCOL_RANGE_UNSPECIFIED {
+            *range = frame.color_range;
+        }
+    }
     let pts_seconds = pts_to_seconds(frame.pts, time_base);
     if let Seek {
         start_time: Some(start_time),
@@ -10101,6 +10115,88 @@ mod tests {
         direct: bool,
     ) -> anyhow::Result<()> {
         check_direct_rgb(640, fps, size, resize_filter, format, direct)
+    }
+
+    #[test]
+    fn test_direct_resize_matrix_fallback() -> anyhow::Result<()> {
+        use crate::util::test_utils::{concat_files, run_ffmpeg};
+        use tempfile::NamedTempFile;
+
+        // Each tagged segment is followed by identical pixels without a
+        // matrix tag. Both should retain the most recent explicit matrix.
+        let first = NamedTempFile::with_suffix(".h264")?;
+        run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:size=128x96:rate=24:duration=0.5",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            first.path().to_str().unwrap(),
+        ])?;
+        let retag = |matrix| -> anyhow::Result<_> {
+            let file = NamedTempFile::with_suffix(".h264")?;
+            run_ffmpeg(&[
+                "-i",
+                first.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:v",
+                &format!("h264_metadata=matrix_coefficients={matrix}"),
+                file.path().to_str().unwrap(),
+            ])?;
+            Ok(file)
+        };
+        let unspecified = retag(2)?;
+        let bt601 = retag(6)?;
+        let stream = concat_files(
+            ".h264",
+            &[
+                first.path(),
+                unspecified.path(),
+                bt601.path(),
+                unspecified.path(),
+            ],
+        )?;
+        let file = NamedTempFile::with_suffix(".mp4")?;
+        run_ffmpeg(&[
+            "-r",
+            "24",
+            "-i",
+            stream.path().to_str().unwrap(),
+            "-c",
+            "copy",
+            file.path().to_str().unwrap(),
+        ])?;
+        let decode = || {
+            decode_video_tensor(
+                uri(&file),
+                VideoStreamRequest {
+                    width: Some(64),
+                    height: Some(48),
+                    ..Default::default()
+                },
+            )
+        };
+        let (expected, pts) = with_direct_path_disabled(decode)?;
+        assert_eq!(pts.len(), 48);
+        assert!(expected.get(0).equal(&expected.get(12)));
+        assert!(!expected.get(0).equal(&expected.get(24)));
+        assert!(expected.get(24).equal(&expected.get(36)));
+
+        let _guard = DIRECT_PATH_ENV.read().unwrap_or_else(|e| e.into_inner());
+        direct_scale_stats::take();
+        let (actual, actual_pts) = decode()?;
+        assert_eq!(direct_scale_stats::take().frames, pts.len());
+        assert_eq!(actual_pts, pts);
+        assert!(actual.equal(&expected));
+        Ok(())
     }
 
     #[test]
