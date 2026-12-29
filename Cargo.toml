@@ -33,7 +33,7 @@ rsmpeg = { version = "0.17.0", features = ["ffmpeg7_1"] }
 # yet, so this pins a fork of upstream tch-rs whose only change is the 2.14
 # binding update (libtorch-2.14 branch, tch 0.27.0). Switch back to crates.io
 # once upstream releases 2.14 support.
-tch = { git = "https://github.com/RikHeijdens/tch-rs", rev = "b75d71aa421ab38983184bd71cd1708dac669fc8", features = ["python-extension"] }
+tch = { git = "https://github.com/RikHeijdens/tch-rs", rev = "4227b89b72059b0651ff83a38637693574e0a2d6", features = ["python-extension"] }
 # Same version as tch; only used for the opaque `C_tensor` handle in src/alloc.rs.
 torch-sys = { git = "https://github.com/RikHeijdens/tch-rs", rev = "b75d71aa421ab38983184bd71cd1708dac669fc8" }
 tempfile = "3.20.0"
